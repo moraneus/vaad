@@ -2,12 +2,12 @@
 // that views depend on, exposes async mutators that hit the server and refresh
 // the local cache.
 
-import { api, getCache, getSession as _getSession, getSettings as _getSettings, getApartments, getPayments, getExpenses, getExpensePayments, getContacts, getDocuments, getReminders, getAdjustments, getAdjustmentPayments, getFeeOverrides, getOwners, getInfrastructureExpenses, getInfrastructureDemands, getInfrastructurePayments, getVaadMembers, getTickets, refreshAll, refreshSession, subscribe } from './api.js';
+import { api, getCache, getSession as _getSession, getSettings as _getSettings, getApartments, getPayments, getExpenses, getExpensePayments, getContacts, getDocuments, getReminders, getAdjustments, getAdjustmentPayments, getFeeOverrides, getApartmentFeeHistory, getOwners, getInfrastructureExpenses, getInfrastructureDemands, getInfrastructurePayments, getVaadMembers, getTickets, getOtherIncome, refreshAll, refreshSession, subscribe } from './api.js';
 
 export { subscribe, refreshAll, refreshSession };
 export const getSession = _getSession;
 export const getSettings = _getSettings;
-export { getApartments, getPayments, getExpenses, getExpensePayments, getContacts, getDocuments, getReminders, getAdjustments, getAdjustmentPayments, getFeeOverrides, getOwners, getInfrastructureExpenses, getInfrastructureDemands, getInfrastructurePayments, getVaadMembers, getTickets };
+export { getApartments, getPayments, getExpenses, getExpensePayments, getContacts, getDocuments, getReminders, getAdjustments, getAdjustmentPayments, getFeeOverrides, getApartmentFeeHistory, getOwners, getInfrastructureExpenses, getInfrastructureDemands, getInfrastructurePayments, getVaadMembers, getTickets, getOtherIncome };
 
 // Read-only helpers
 export const getDocument = (id) => getDocuments().find(d => d.id === id);
@@ -84,6 +84,19 @@ export async function upsertExpensePayment(p) {
 }
 export async function deleteExpensePayment(id) {
   await api.deleteExpensePayment(id);
+  await refreshAll();
+}
+
+// ---- Building-level income (not tied to any apartment) ----
+export async function upsertOtherIncome(row) {
+  const res = row.id
+    ? await api.updateOtherIncome(row.id, row)
+    : await api.createOtherIncome(row);
+  await refreshAll();
+  return res;
+}
+export async function deleteOtherIncome(id) {
+  await api.deleteOtherIncome(id);
   await refreshAll();
 }
 export async function setExpensePaymentFrozen(id, frozen) {
@@ -189,6 +202,31 @@ export async function updateMonthlyFeeEntry(id, patch) {
 }
 export async function removeMonthlyFeeEntry(id) {
   try { await api.deleteFeeHistory(id); await refreshAll(); return true; }
+  catch { return false; }
+}
+
+// ---- Global ₪/m² rate history ----
+export async function addSqmRateEntry({ from, amount }) {
+  await api.saveSqmRateHistory({ effectiveFrom: from, amount });
+  await refreshAll();
+}
+export async function updateSqmRateEntry(id, patch) {
+  await api.saveSqmRateHistory({ id, effectiveFrom: patch.from, amount: patch.amount });
+  await refreshAll();
+}
+export async function removeSqmRateEntry(id) {
+  try { await api.deleteSqmRateHistory(id); await refreshAll(); return true; }
+  catch { return false; }
+}
+
+// ---- Per-apartment versioned pricing ----
+// payload: { apartmentId, effectiveFrom, mode, fixedAmount?, areaSqm?, ratePerSqm?, id? }
+export async function saveApartmentFee(payload) {
+  await api.saveApartmentFeeHistory(payload);
+  await refreshAll();
+}
+export async function removeApartmentFee(id) {
+  try { await api.deleteApartmentFeeHistory(id); await refreshAll(); return true; }
   catch { return false; }
 }
 

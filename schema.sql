@@ -29,6 +29,17 @@ CREATE TABLE IF NOT EXISTS monthly_fee_history (
   amount REAL NOT NULL
 );
 
+-- Global price-per-square-meter rate, time-versioned exactly like
+-- monthly_fee_history. Used by apartments priced in 'area' mode that do NOT
+-- carry a dedicated per-apartment rate: fee = area_sqm × (rate at that month).
+-- No row → no global rate (area-priced apartments without a dedicated rate
+-- resolve to 0 for that month, same as an unset global fee).
+CREATE TABLE IF NOT EXISTS sqm_rate_history (
+  id TEXT PRIMARY KEY,
+  effective_from TEXT NOT NULL,
+  amount REAL NOT NULL
+);
+
 -- Per-apartment per-month fee override. When present, replaces the value from
 -- monthly_fee_history for that single (apartment, year, month) cell. Used when
 -- a particular apartment has a non-standard expected fee for a single month
@@ -44,6 +55,41 @@ CREATE TABLE IF NOT EXISTS apartment_monthly_fee_overrides (
   PRIMARY KEY (apartment_id, year, month)
 );
 CREATE INDEX IF NOT EXISTS idx_fee_override_ym ON apartment_monthly_fee_overrides(year, month);
+
+-- Asset type label (singleton per apartment). Stored separately from
+-- `apartments` so adding it is idempotent (D1 has no conditional ALTER and
+-- schema.sql re-runs every deploy). No row → treated as 'apartment'.
+-- 'other' carries free text in asset_type_other. Label only — does not affect
+-- pricing, permissions, or reports.
+CREATE TABLE IF NOT EXISTS apartment_asset (
+  apartment_id TEXT PRIMARY KEY REFERENCES apartments(id) ON DELETE CASCADE,
+  asset_type TEXT NOT NULL DEFAULT 'apartment'
+    CHECK (asset_type IN ('apartment', 'office', 'store', 'other')),
+  asset_type_other TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Per-apartment monthly-fee pricing, time-versioned (like monthly_fee_history
+-- but per apartment). The latest row with effective_from <= the target month
+-- governs that month; earlier months keep their previous value. No row for an
+-- apartment → mode 'default' → the global monthly fee (current behavior).
+--   mode='default' → use the global monthly fee (fields below ignored)
+--   mode='fixed'   → fixed_amount is the apartment's monthly fee
+--   mode='area'    → area_sqm × COALESCE(rate_per_sqm, global sqm rate at month)
+-- This sits BELOW the per-(apt,year,month) override and ABOVE the global fee in
+-- the resolution order, so one-off overrides still win.
+CREATE TABLE IF NOT EXISTS apartment_fee_history (
+  id TEXT PRIMARY KEY,
+  apartment_id TEXT NOT NULL REFERENCES apartments(id) ON DELETE CASCADE,
+  effective_from TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'default'
+    CHECK (mode IN ('default', 'fixed', 'area')),
+  fixed_amount REAL,
+  area_sqm REAL,
+  rate_per_sqm REAL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_apt_fee_hist ON apartment_fee_history(apartment_id, effective_from);
 
 CREATE TABLE IF NOT EXISTS apartments (
   id TEXT PRIMARY KEY,
@@ -157,27 +203,9 @@ CREATE TABLE IF NOT EXISTS user_password_secrets (
   PRIMARY KEY (scope, scope_id)
 );
 
--- One-time idempotent migration. For every apartment without an existing
--- owner link, create an owners row from the legacy fields and link it.
--- Re-running is a no-op (NOT EXISTS guards everything).
-INSERT INTO owners (id, name, phone, email, password_hash, password_salt, iterations, password_set_at)
-SELECT 'own-' || a.id,
-       COALESCE(NULLIF(occ.owner_name, ''), NULLIF(a.owner, ''), 'בעלים דירה ' || a.number),
-       COALESCE(NULLIF(occ.owner_phone, ''), NULLIF(a.phone, '')),
-       NULLIF(occ.owner_email, ''),
-       aoa.password_hash, aoa.password_salt, aoa.iterations, aoa.password_set_at
-  FROM apartments a
-  LEFT JOIN apartment_occupancy   occ ON occ.apartment_id = a.id
-  LEFT JOIN apartment_owner_auth  aoa ON aoa.apartment_id = a.id
- WHERE NOT EXISTS (SELECT 1 FROM apartment_owner_link l WHERE l.apartment_id = a.id)
-   AND NOT EXISTS (SELECT 1 FROM owners o WHERE o.id = 'own-' || a.id);
-
-INSERT INTO apartment_owner_link (apartment_id, owner_id)
-SELECT a.id, 'own-' || a.id
-  FROM apartments a
- WHERE NOT EXISTS (SELECT 1 FROM apartment_owner_link l WHERE l.apartment_id = a.id)
-   AND EXISTS (SELECT 1 FROM owners o WHERE o.id = 'own-' || a.id);
-
+-- NOTE: these two tables MUST stay above the owner migration below —
+-- it LEFT JOINs both, so creating them later makes schema.sql fail on a
+-- fresh database with "no such table". (Fixed 2026-08-15.)
 -- Apartment occupancy metadata. Singleton-per-apartment. Stored separately
 -- from `apartments` so adding the columns is idempotent (D1 doesn't support
 -- conditional ALTER). When no row exists for an apartment, the apartment is
@@ -208,6 +236,28 @@ CREATE TABLE IF NOT EXISTS apartment_owner_auth (
   password_set_at TEXT,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- One-time idempotent migration. For every apartment without an existing
+-- owner link, create an owners row from the legacy fields and link it.
+-- Re-running is a no-op (NOT EXISTS guards everything).
+INSERT INTO owners (id, name, phone, email, password_hash, password_salt, iterations, password_set_at)
+SELECT 'own-' || a.id,
+       COALESCE(NULLIF(occ.owner_name, ''), NULLIF(a.owner, ''), 'בעלים דירה ' || a.number),
+       COALESCE(NULLIF(occ.owner_phone, ''), NULLIF(a.phone, '')),
+       NULLIF(occ.owner_email, ''),
+       aoa.password_hash, aoa.password_salt, aoa.iterations, aoa.password_set_at
+  FROM apartments a
+  LEFT JOIN apartment_occupancy   occ ON occ.apartment_id = a.id
+  LEFT JOIN apartment_owner_auth  aoa ON aoa.apartment_id = a.id
+ WHERE NOT EXISTS (SELECT 1 FROM apartment_owner_link l WHERE l.apartment_id = a.id)
+   AND NOT EXISTS (SELECT 1 FROM owners o WHERE o.id = 'own-' || a.id);
+
+INSERT INTO apartment_owner_link (apartment_id, owner_id)
+SELECT a.id, 'own-' || a.id
+  FROM apartments a
+ WHERE NOT EXISTS (SELECT 1 FROM apartment_owner_link l WHERE l.apartment_id = a.id)
+   AND EXISTS (SELECT 1 FROM owners o WHERE o.id = 'own-' || a.id);
+
 
 -- Owner recovery identity. Parallel to apartment_recovery but for the owner
 -- credential set. The Google account verified here is used by the owner's
@@ -936,6 +986,51 @@ INSERT OR IGNORE INTO settings (key, value) VALUES
   ('b2_application_key_iv',   ''),
   ('b2_bucket_name',          ''),
   ('b2_endpoint',             '');
+
+-- Income that belongs to the BUILDING rather than to any apartment: supplier
+-- credits (זיכוי), roof-antenna rent, a let parking space or storage room.
+-- Deliberately NOT keyed to apartment_id — that is the whole point. Recorded
+-- when the money actually arrives; there is no "expected" side, so this never
+-- participates in the apartment collection-rate statistic. It DOES count
+-- toward the building balance (calc.js actualIncomeForMonth).
+CREATE TABLE IF NOT EXISTS other_income (
+  id TEXT PRIMARY KEY,
+  received_on TEXT NOT NULL,
+  amount REAL NOT NULL,
+  category TEXT,
+  payer TEXT,
+  method TEXT,
+  notes TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_other_income_date ON other_income(received_on);
+
+-- Receipts/screenshots for an other_income row. A separate table rather than
+-- reusing document_links, because that table carries
+-- CHECK(target_type IN ('expense','payment')) and SQLite cannot widen a CHECK
+-- constraint idempotently. Same reasoning as infrastructure_expense_documents
+-- and expense_payment_documents. Unlike document_links this has a real FK to
+-- its target, so deleting the income row cleans the link up.
+CREATE TABLE IF NOT EXISTS other_income_documents (
+  document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  income_id   TEXT NOT NULL REFERENCES other_income(id) ON DELETE CASCADE,
+  PRIMARY KEY (document_id, income_id)
+);
+CREATE INDEX IF NOT EXISTS idx_other_income_doc ON other_income_documents(income_id);
+
+-- Optional link from a building-income row to a contact, so "who paid" can be
+-- a real contact rather than retyped text. Stored separately from other_income
+-- because that table already exists in deployed databases and SQLite cannot add
+-- a column idempotently in a schema file that re-runs on every deploy.
+-- Deliberately NOT foreign-keyed on contact_id — same reasoning as
+-- expense_contact_link: deleting a contact must not cascade into income rows.
+-- The frontend reconciles by checking whether the contact still exists.
+CREATE TABLE IF NOT EXISTS other_income_contact_link (
+  income_id  TEXT PRIMARY KEY REFERENCES other_income(id) ON DELETE CASCADE,
+  contact_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_other_income_contact ON other_income_contact_link(contact_id);
+
 
 -- One-time normalization (idempotent): the new model has only two derived
 -- statuses (in_progress / done). Legacy 'closed' and 'paused' expense rows are

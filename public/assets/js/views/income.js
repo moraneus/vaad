@@ -1,9 +1,10 @@
 // Income — apartments × months grid + quick payment recording
 
-import { getApartments, getPayments, getSettings, deletePayment, getAdjustmentPayments, getAdjustments, getInfrastructurePayments, getInfrastructureDemands } from '../store.js';
+import { getApartments, getPayments, getSettings, deletePayment, getAdjustmentPayments, getAdjustments, getInfrastructurePayments, getInfrastructureDemands, getOtherIncome, upsertOtherIncome, deleteOtherIncome, getDocuments, uploadDocument, deleteDocument, getContacts, upsertContact } from '../store.js';
 import { fmtCurrency, esc, fmtDate, todayISO, downloadBlob } from '../utils.js';
 import { t, monthName } from '../i18n.js';
-import { apartmentMonthStatus, apartmentOutstanding, expectedIncomeForMonth, actualIncomeForMonth, availableYears, lastMonthInScope } from '../calc.js';
+import { apartmentMonthStatus, apartmentOutstanding, expectedIncomeForMonth, actualIncomeForMonth, availableYears, lastMonthInScope, otherIncomeForMonth, otherIncomeForYear } from '../calc.js';
+import { otherIncomeRowsForYear, distinctValues } from '../other-income.js';
 import { setHTML, renderPageHeader, renderEmpty, openModal, confirmDialog, toast, requireAdmin, Icon } from '../ui.js';
 import { getSession } from '../store.js';
 import { openPaymentDialog } from './apartments.js';
@@ -171,7 +172,11 @@ export function renderIncome() {
         </div>
       </div>
     `}
+
+    ${renderOtherIncomeSection(isAdmin)}
   `);
+
+  wireOtherIncomeSection(isAdmin);
 
   document.getElementById('year-select')?.addEventListener('change', (e) => {
     curYear = Number(e.target.value);
@@ -232,6 +237,352 @@ export function renderIncome() {
     const apt = getApartments().find(a => a.id === c.dataset.aid);
     openMonthPaymentsDialog(apt, curYear, Number(c.dataset.m));
   }));
+}
+
+// ---- Building-level income ("הכנסות נוספות") ----
+// Money the building receives that belongs to no apartment: supplier credits
+// (זיכוי), roof-antenna rent, a let parking space. Rendered as its own section
+// with its own total, deliberately outside the collection-rate stat above —
+// there is no "expected" counterpart to compare it against.
+
+// Documents attached to one other_income row.
+function otherIncomeDocs(id) {
+  return getDocuments().filter(d => (d.links || []).some(l => l.type === 'other_income' && l.targetId === id));
+}
+
+// "Who paid" — a linked contact renders as a link through to the contacts
+// screen; a contact that has since been deleted degrades to a note rather than
+// a blank cell (the link carries no FK on purpose, see other-income.js);
+// otherwise the free text stands.
+function renderPayerCell(row) {
+  if (row.contactId) {
+    const c = getContacts().find(x => x.id === row.contactId);
+    if (c) {
+      return `<a href="#contacts?id=${esc(c.id)}" style="text-decoration:underline">${esc(c.company || c.name || '—')}</a>${c.phone ? `<div class="muted" style="font-size:12px">${esc(c.phone)}</div>` : ''}`;
+    }
+    return `<span class="muted">${esc(t('exp.contact.deleted'))}</span>`;
+  }
+  return esc(row.payer || '—');
+}
+
+// Localized payment-method label, falling back to the raw value for legacy
+// or free-form strings.
+function incomeMethodLabel(method) {
+  const known = new Set(['bank', 'standing_order', 'bit', 'check', 'cash', 'other']);
+  if (!method) return '—';
+  return known.has(method) ? t(`pay.method.${method}`) : method;
+}
+
+function renderOtherIncomeSection(isAdmin) {
+  const rows = otherIncomeRowsForYear(getOtherIncome(), curYear)
+    .slice()
+    .sort((a, b) => String(b.receivedOn || '').localeCompare(String(a.receivedOn || '')));
+  const total = otherIncomeForYear(curYear);
+
+  const addBtn = isAdmin
+    ? `<button class="btn btn--sm btn--primary" data-act="oi-add">${Icon.plus} ${esc(t('income.other.add'))}</button>`
+    : '';
+
+  const body = rows.length === 0
+    ? `<div class="muted" style="padding:14px 4px; font-size:13px">${esc(t('income.other.empty', { year: curYear }))}</div>`
+    : `
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>${esc(t('income.other.col.date'))}</th>
+              <th>${esc(t('income.other.col.category'))}</th>
+              <th>${esc(t('income.other.col.payer'))}</th>
+              <th class="num">${esc(t('income.other.col.amount'))}</th>
+              <th>${esc(t('income.other.col.method'))}</th>
+              <th>${esc(t('income.other.col.docs'))}</th>
+              ${isAdmin ? '<th class="actions"></th>' : ''}
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map(r => {
+              const docs = otherIncomeDocs(r.id);
+              return `
+                <tr>
+                  <td>${fmtDate(r.receivedOn)}</td>
+                  <td>${r.category ? `<span class="badge">${esc(r.category)}</span>` : '<span class="muted">—</span>'}</td>
+                  <td>${renderPayerCell(r)}${r.notes ? `<div class="muted" style="font-size:12px">${esc(r.notes)}</div>` : ''}</td>
+                  <td class="num text-success">+${fmtCurrency(r.amount)}</td>
+                  <td>${esc(incomeMethodLabel(r.method))}</td>
+                  <td>${docs.length
+                    ? docs.map(d => `<a class="btn btn--sm btn--ghost" href="/api/documents/${esc(d.id)}" target="_blank" rel="noopener" title="${esc(d.displayName || d.name)}">${Icon.document}</a>`).join(' ')
+                    : `<span class="muted">${Icon.document} 0</span>`}</td>
+                  ${isAdmin ? `
+                    <td class="actions">
+                      <button class="btn btn--sm btn--icon" data-act="oi-edit" data-id="${esc(r.id)}" title="${esc(t('common.edit'))}">${Icon.edit}</button>
+                      <button class="btn btn--sm btn--icon" data-act="oi-del" data-id="${esc(r.id)}" title="${esc(t('common.delete'))}">${Icon.trash}</button>
+                    </td>
+                  ` : ''}
+                </tr>
+              `;
+            }).join('')}
+          </tbody>
+          <tfoot>
+            <tr>
+              <td colspan="3"><strong>${esc(t('income.other.total', { year: curYear }))}</strong></td>
+              <td class="num text-success"><strong>+${fmtCurrency(total)}</strong></td>
+              <td colspan="${isAdmin ? 3 : 2}"></td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+    `;
+
+  return `
+    <div class="card" style="margin-top:18px">
+      <div class="hstack" style="margin-bottom:10px; gap:10px; align-items:baseline">
+        <strong>${esc(t('income.other.title'))}</strong>
+        <span class="muted" style="font-size:12px">${esc(t('income.other.hint'))}</span>
+        <div class="spacer"></div>
+        ${addBtn}
+      </div>
+      ${body}
+    </div>
+  `;
+}
+
+function wireOtherIncomeSection(isAdmin) {
+  if (!isAdmin) return;
+  document.querySelector('[data-act="oi-add"]')?.addEventListener('click', () => openOtherIncomeDialog(null));
+  document.querySelectorAll('[data-act="oi-edit"]').forEach(b => b.addEventListener('click', () => {
+    const row = getOtherIncome().find(r => r.id === b.dataset.id);
+    if (row) openOtherIncomeDialog(row);
+  }));
+  document.querySelectorAll('[data-act="oi-del"]').forEach(b => b.addEventListener('click', async () => {
+    if (!requireAdmin()) return;
+    const row = getOtherIncome().find(r => r.id === b.dataset.id);
+    const ok = await confirmDialog({
+      title: t('income.other.delete.title'),
+      message: t('income.other.delete.message', { amount: fmtCurrency(row?.amount || 0) }),
+      danger: true,
+      confirmText: t('common.delete'),
+    });
+    if (!ok) return;
+    try {
+      await deleteOtherIncome(b.dataset.id);
+      toast(t('income.other.deleted'), 'success');
+      renderIncome();
+    } catch (err) { toast(err.message || t('common.error'), 'danger'); }
+  }));
+}
+
+// Add / edit dialog. Category and payer are free text backed by a datalist of
+// values already used, so a new kind is just typed — no configuration screen.
+function openOtherIncomeDialog(editing) {
+  if (!requireAdmin()) return;
+  const isEdit = !!editing;
+  const all = getOtherIncome();
+  const categories = distinctValues(all, 'category');
+  const payers = distinctValues(all, 'payer');
+  const methods = ['bank', 'standing_order', 'bit', 'check', 'cash', 'other'];
+  const contacts = [...getContacts()].sort((a, b) =>
+    String(a.company || a.name || '').localeCompare(String(b.company || b.name || ''), 'he'));
+
+  const m = openModal({
+    title: isEdit ? t('income.other.dialog.edit') : t('income.other.dialog.add'),
+    body: `
+      <form id="oi-form" class="form-grid">
+        <div class="field field--required">
+          <label class="field__label">${esc(t('income.other.field.date'))}</label>
+          <input class="input" type="date" name="receivedOn" value="${esc(isEdit ? (editing.receivedOn || '') : todayISO())}" required />
+        </div>
+        <div class="field field--required">
+          <label class="field__label">${esc(t('income.other.field.amount'))}</label>
+          <input class="input" type="number" name="amount" step="0.01" min="0" value="${esc(isEdit ? String(editing.amount ?? '') : '')}" required />
+        </div>
+        <div class="field">
+          <label class="field__label">${esc(t('income.other.field.category'))}</label>
+          <input class="input" name="category" list="oi-categories" value="${esc(isEdit ? (editing.category || '') : '')}" placeholder="${esc(t('income.other.field.categoryPlaceholder'))}" />
+          <datalist id="oi-categories">${categories.map(c => `<option value="${esc(c)}"></option>`).join('')}</datalist>
+        </div>
+        <div class="field" style="grid-column:1/-1">
+          <label class="field__label">${esc(t('income.other.field.payer'))}</label>
+          <div class="hstack" style="gap:6px">
+            <select class="select" name="contactId" id="oi-contact-sel" style="flex:1">
+              <option value="" ${!isEdit || !editing.contactId ? 'selected' : ''}>${esc(t('income.other.field.contactNone'))}</option>
+              ${contacts.map(c => `
+                <option value="${esc(c.id)}" ${isEdit && editing.contactId === c.id ? 'selected' : ''}>${esc(c.company || '—')}${c.name ? ` · ${esc(c.name)}` : ''}${c.phone ? ` · ${esc(c.phone)}` : ''}</option>
+              `).join('')}
+            </select>
+            <button type="button" class="btn btn--sm" id="oi-new-contact">+ ${esc(t('income.other.field.contactCreate'))}</button>
+          </div>
+          <div class="hstack" style="gap:8px; margin:6px 0 4px; align-items:center">
+            <div style="flex:1; height:1px; background:var(--c-border)"></div>
+            <span class="muted" style="font-size:11px">${esc(t('income.other.field.or'))}</span>
+            <div style="flex:1; height:1px; background:var(--c-border)"></div>
+          </div>
+          <input class="input" name="payer" id="oi-payer-input" list="oi-payers" value="${esc(isEdit ? (editing.payer || '') : '')}" placeholder="${esc(t('income.other.field.payerPlaceholder'))}" />
+          <datalist id="oi-payers">${payers.map(p => `<option value="${esc(p)}"></option>`).join('')}</datalist>
+          <div class="field__hint" id="oi-payer-hint" style="display:none">${esc(t('income.other.field.payerDisabledHint'))}</div>
+        </div>
+        <div class="field">
+          <label class="field__label">${esc(t('income.other.field.method'))}</label>
+          <select class="select" name="method">
+            <option value="">${esc(t('income.other.field.methodNone'))}</option>
+            ${methods.map(k => `<option value="${k}" ${isEdit && editing.method === k ? 'selected' : ''}>${esc(t(`pay.method.${k}`))}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field" style="grid-column:1/-1">
+          <label class="field__label">${esc(t('common.notes'))}</label>
+          <textarea class="textarea" name="notes" rows="2">${esc(isEdit ? (editing.notes || '') : '')}</textarea>
+        </div>
+        <div class="field" style="grid-column:1/-1">
+          <label class="field__label">${esc(t('income.other.field.files'))}</label>
+          <div class="field__hint">${esc(t('income.other.field.filesHint'))}</div>
+          <div id="oi-existing-docs" style="margin-top:8px"></div>
+          <div id="oi-files-queue" style="display:flex; flex-direction:column; gap:6px; margin-top:8px"></div>
+          <div style="margin-top:8px">
+            <input type="file" id="oi-files-input" accept="image/*,application/pdf" multiple style="display:none" />
+            <button type="button" class="btn btn--sm" id="oi-add-files-btn">${Icon.upload} ${esc(t('exp.dialog.addFiles'))}</button>
+          </div>
+        </div>
+      </form>
+    `,
+    footer: `
+      <button class="btn" data-act="cancel">${esc(t('common.cancel'))}</button>
+      <button class="btn btn--primary" data-act="save">${esc(isEdit ? t('common.save') : t('common.add'))}</button>
+    `,
+  });
+
+  // ----- Payer: contact OR free text, never both -----
+  // Selecting a contact disables the text box (and vice versa by clearing the
+  // select), so there is exactly one answer to "who paid".
+  const contactSel = m.bodyEl.querySelector('#oi-contact-sel');
+  const payerInput = m.bodyEl.querySelector('#oi-payer-input');
+  const payerHint = m.bodyEl.querySelector('#oi-payer-hint');
+  const syncPayerMode = () => {
+    const linked = !!contactSel.value;
+    payerInput.disabled = linked;
+    payerInput.style.opacity = linked ? '0.5' : '';
+    payerHint.style.display = linked ? 'block' : 'none';
+  };
+  contactSel.addEventListener('change', syncPayerMode);
+  syncPayerMode();
+
+  // Create a contact without leaving the form, then select it. Mirrors the
+  // expense form's "+ קשר חדש".
+  m.bodyEl.querySelector('#oi-new-contact').addEventListener('click', async () => {
+    const company = (window.prompt(t('income.other.field.contactCreatePrompt')) || '').trim();
+    if (!company) return;
+    try {
+      const saved = await upsertContact({ company });
+      const id = saved?.id;
+      const opt = document.createElement('option');
+      opt.value = id || '';
+      opt.textContent = company;
+      contactSel.appendChild(opt);
+      if (id) contactSel.value = id;
+      syncPayerMode();
+      toast(t('income.other.field.contactCreated'), 'success');
+    } catch (err) { toast(err.message || t('common.error'), 'danger'); }
+  });
+
+  // ----- File queue + already-attached receipts -----
+  const existingDocs = isEdit ? otherIncomeDocs(editing.id) : [];
+  const pendingFiles = [];
+  const queueEl = m.bodyEl.querySelector('#oi-files-queue');
+  const existingEl = m.bodyEl.querySelector('#oi-existing-docs');
+  const fileInput = m.bodyEl.querySelector('#oi-files-input');
+
+  const renderQueue = () => {
+    if (!pendingFiles.length) { setHTML(queueEl, ''); return; }
+    setHTML(queueEl, `
+      <div class="muted" style="font-size:12px">${esc(t('exp.dialog.filesPending', { n: pendingFiles.length }))}</div>
+      ${pendingFiles.map((entry, i) => `
+        <div class="hstack" style="border:1px solid var(--c-border); padding:6px 10px; border-radius:8px; font-size:13px; gap:8px">
+          <span title="${esc(entry.file.name)}">${Icon.document}</span>
+          <input class="input oi-pending-name" type="text" data-i="${i}" value="${esc(entry.displayName)}" style="flex:1; min-width:120px; font-size:13px; padding:4px 8px" />
+          <button type="button" class="btn btn--sm btn--icon" data-rm-i="${i}" title="${esc(t('common.delete'))}">${Icon.trash}</button>
+        </div>
+      `).join('')}
+    `);
+    queueEl.querySelectorAll('[data-rm-i]').forEach(b => b.addEventListener('click', () => {
+      pendingFiles.splice(Number(b.dataset.rmI), 1);
+      renderQueue();
+    }));
+    queueEl.querySelectorAll('.oi-pending-name').forEach(el => el.addEventListener('input', () => {
+      const i = Number(el.dataset.i);
+      if (pendingFiles[i]) pendingFiles[i].displayName = el.value;
+    }));
+  };
+
+  const renderExisting = () => {
+    if (!existingDocs.length) { setHTML(existingEl, ''); return; }
+    setHTML(existingEl, `
+      <div class="muted" style="font-size:12px; margin-bottom:4px">${esc(t('infra.dialog.filesExisting', { n: existingDocs.length }))}</div>
+      ${existingDocs.map(d => `
+        <div class="hstack" style="border:1px solid var(--c-border); padding:6px 10px; border-radius:8px; font-size:13px; margin-bottom:4px; gap:6px">
+          <span>${Icon.document}</span>
+          <span title="${esc(d.displayName || d.name)}" style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(d.displayName || d.name)}</span>
+          <a class="btn btn--sm" href="/api/documents/${esc(d.id)}" target="_blank" rel="noopener">${esc(t('common.view'))}</a>
+          <button type="button" class="btn btn--sm btn--icon" data-del-doc="${esc(d.id)}" title="${esc(t('common.delete'))}">${Icon.trash}</button>
+        </div>
+      `).join('')}
+    `);
+    existingEl.querySelectorAll('[data-del-doc]').forEach(b => b.addEventListener('click', async () => {
+      const ok = await confirmDialog({ title: t('docs.delete.title'), message: t('docs.delete.message'), confirmText: t('common.delete'), danger: true });
+      if (!ok) return;
+      try {
+        await deleteDocument(b.dataset.delDoc);
+        const idx = existingDocs.findIndex(x => x.id === b.dataset.delDoc);
+        if (idx >= 0) existingDocs.splice(idx, 1);
+        renderExisting();
+      } catch (err) { toast(err.message || t('common.error'), 'danger'); }
+    }));
+  };
+
+  m.bodyEl.querySelector('#oi-add-files-btn').addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', () => {
+    for (const f of fileInput.files || []) pendingFiles.push({ file: f, displayName: f.name });
+    fileInput.value = '';
+    renderQueue();
+  });
+  renderExisting();
+
+  m.footerEl.querySelector('[data-act="cancel"]').addEventListener('click', () => m.close());
+  m.footerEl.querySelector('[data-act="save"]').addEventListener('click', async () => {
+    const f = m.bodyEl.querySelector('#oi-form');
+    const data = Object.fromEntries(new FormData(f).entries());
+    if (!data.receivedOn) { toast(t('income.other.dateRequired'), 'warning'); return; }
+    const amount = Number(data.amount);
+    if (!data.amount || !Number.isFinite(amount) || amount <= 0) { toast(t('income.other.amountRequired'), 'warning'); return; }
+    const saveBtn = m.footerEl.querySelector('[data-act="save"]');
+    saveBtn.disabled = true;
+    try {
+      // Either/or: a linked contact wins and the free text is cleared, so the
+      // two can never disagree about who paid.
+      const contactId = data.contactId || '';
+      const saved = await upsertOtherIncome({
+        id: isEdit ? editing.id : undefined,
+        receivedOn: data.receivedOn,
+        amount,
+        category: data.category || '',
+        payer: contactId ? '' : (data.payer || ''),
+        method: data.method || '',
+        notes: data.notes || '',
+        contactId,
+      });
+      const rowId = saved?.id || (isEdit ? editing.id : null);
+      let uploadFails = 0;
+      if (rowId) {
+        for (const entry of pendingFiles) {
+          try { await uploadDocument(entry.file, { type: 'other_income', id: rowId }, entry.displayName); }
+          catch (err) { uploadFails++; toast(`${entry.file.name}: ${err.message || t('common.error')}`, 'danger'); }
+        }
+      }
+      if (uploadFails === 0) toast(isEdit ? t('income.other.updated') : t('income.other.added'), 'success');
+      m.close();
+      renderIncome();
+    } catch (err) {
+      toast(err.message || t('common.error'), 'danger');
+      saveBtn.disabled = false;
+    }
+  });
 }
 
 function renderRow(apt, isAdmin) {
@@ -468,13 +819,17 @@ function computeIncomeReport(range) {
     const paid = rows.reduce((s, r) => s + (r.cells.find(c => c.year === year && c.month === month)?.paid || 0), 0);
     const adjustments = adjustmentIncomeForMonth(year, month);
     const infrastructure = infrastructureIncomeForMonth(year, month);
-    return { year, month, expected, paid, adjustments, infrastructure };
+    // Building-level income is reported as its own column rather than folded
+    // into `paid`, which stays "what residents paid against what they owe".
+    const otherIncome = otherIncomeForMonth(year, month);
+    return { year, month, expected, paid, adjustments, infrastructure, otherIncome };
   });
   const grandExpected = monthlyTotals.reduce((s, x) => s + x.expected, 0);
   const grandPaid = monthlyTotals.reduce((s, x) => s + x.paid, 0);
   const grandAdj = monthlyTotals.reduce((s, x) => s + x.adjustments, 0);
   const grandInfra = monthlyTotals.reduce((s, x) => s + x.infrastructure, 0);
-  return { rows, monthlyTotals, grandExpected, grandPaid, grandAdj, grandInfra };
+  const grandOther = monthlyTotals.reduce((s, x) => s + x.otherIncome, 0);
+  return { rows, monthlyTotals, grandExpected, grandPaid, grandAdj, grandInfra, grandOther };
 }
 
 // CSV export of the income report. UTF-8 BOM keeps Excel happy with Hebrew.
@@ -527,6 +882,14 @@ function exportIncomeCSV(range) {
     for (const m of data.monthlyTotals) { infra.push(''); infra.push(m.infrastructure.toFixed(2)); }
     infra.push('', data.grandInfra.toFixed(2), '');
     lines.push(infra.map(q).join(','));
+  }
+  // Building-level income — same shape again. A distinct line rather than part
+  // of "paid", because it is not owed by anyone.
+  if (data.grandOther > 0) {
+    const other = ['', t('income.other.title')];
+    for (const m of data.monthlyTotals) { other.push(''); other.push(m.otherIncome.toFixed(2)); }
+    other.push('', data.grandOther.toFixed(2), '');
+    lines.push(other.map(q).join(','));
   }
   const BOM = '﻿';
   const filename = `income_${range.from}_to_${range.to}.csv`;
@@ -624,6 +987,15 @@ function exportIncomePDF(range) {
           ${data.monthlyTotals.map(m => `<td class="num"></td><td class="num paid">${m.infrastructure > 0 ? '+' + esc(fmtCurrency(m.infrastructure)) : '—'}</td>`).join('')}
           <td class="num"></td>
           <td class="num paid">+${esc(fmtCurrency(data.grandInfra))}</td>
+          <td class="num"></td>
+        </tr>
+      ` : ''}
+      ${data.grandOther > 0 ? `
+        <tr>
+          <td colspan="2">${esc(t('income.other.title'))}</td>
+          ${data.monthlyTotals.map(m => `<td class="num"></td><td class="num paid">${m.otherIncome > 0 ? '+' + esc(fmtCurrency(m.otherIncome)) : '—'}</td>`).join('')}
+          <td class="num"></td>
+          <td class="num paid">+${esc(fmtCurrency(data.grandOther))}</td>
           <td class="num"></td>
         </tr>
       ` : ''}

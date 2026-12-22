@@ -202,7 +202,7 @@ function openExpenseDialog(exp = null) {
       ${existingDocs.map(d => `
         <div class="hstack" style="border:1px solid var(--c-border); padding:6px 10px; border-radius:8px; font-size:13px; margin-bottom:4px; gap:6px">
           <span>${Icon.document}</span>
-          <span style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(d.displayName || d.name)}</span>
+          <span title="${esc(d.displayName || d.name)}" style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(d.displayName || d.name)}</span>
           <a class="btn btn--sm" href="/api/documents/${esc(d.id)}" target="_blank" rel="noopener" title="${esc(t('common.view'))}">${esc(t('common.view'))}</a>
           <a class="btn btn--sm btn--icon" href="/api/documents/${esc(d.id)}" download="${esc(d.displayName || d.name)}" title="${esc(t('common.download'))}">${Icon.download}</a>
           <button type="button" class="btn btn--sm btn--icon" data-del-doc="${esc(d.id)}" title="${esc(t('common.delete'))}">${Icon.trash}</button>
@@ -210,7 +210,7 @@ function openExpenseDialog(exp = null) {
       `).join('')}
     `);
     existingEl.querySelectorAll('[data-del-doc]').forEach(b => b.addEventListener('click', async () => {
-      const ok = await confirmDialog({ title: t('common.delete'), message: t('docs.delete.confirm'), confirmText: t('common.delete'), danger: true });
+      const ok = await confirmDialog({ title: t('docs.delete.title'), message: t('docs.delete.message'), confirmText: t('common.delete'), danger: true });
       if (!ok) return;
       try {
         await deleteDocument(b.dataset.delDoc);

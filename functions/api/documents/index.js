@@ -68,6 +68,11 @@ export const onRequestGet = async ({ request, env }) => {
     `SELECT document_id AS docId, ticket_id AS targetId
      FROM ticket_documents WHERE document_id IN (${placeholders})`
   ).bind(...ids).all()).results : [];
+  // Receipts on building-level income rows — same separate-table pattern.
+  const otherIncomeLinks = ids.length ? (await env.DB.prepare(
+    `SELECT document_id AS docId, income_id AS targetId
+     FROM other_income_documents WHERE document_id IN (${placeholders})`
+  ).bind(...ids).all()).results : [];
   const linkMap = new Map();
   for (const l of links) {
     if (!linkMap.has(l.docId)) linkMap.set(l.docId, []);
@@ -84,6 +89,10 @@ export const onRequestGet = async ({ request, env }) => {
   for (const l of ticketLinks) {
     if (!linkMap.has(l.docId)) linkMap.set(l.docId, []);
     linkMap.get(l.docId).push({ type: 'ticket', targetId: l.targetId });
+  }
+  for (const l of otherIncomeLinks) {
+    if (!linkMap.has(l.docId)) linkMap.set(l.docId, []);
+    linkMap.get(l.docId).push({ type: 'other_income', targetId: l.targetId });
   }
   for (const d of docs.results) d.links = linkMap.get(d.id) || [];
   return json({ documents: docs.results });
@@ -156,6 +165,9 @@ export const onRequestPost = async ({ request, env }) => {
         .bind(id, targetId).run();
     } else if (targetType === 'ticket') {
       await env.DB.prepare('INSERT OR IGNORE INTO ticket_documents (document_id, ticket_id) VALUES (?, ?)')
+        .bind(id, targetId).run();
+    } else if (targetType === 'other_income') {
+      await env.DB.prepare('INSERT OR IGNORE INTO other_income_documents (document_id, income_id) VALUES (?, ?)')
         .bind(id, targetId).run();
     }
   }

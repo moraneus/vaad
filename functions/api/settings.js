@@ -11,6 +11,7 @@ async function loadSettings(db) {
   for (const r of rows.results) map[r.key] = r.value;
   const counts = await db.prepare('SELECT id, effective_from AS effectiveFrom, count FROM apartment_count_history ORDER BY effective_from ASC').all();
   const fees = await db.prepare('SELECT id, effective_from AS effectiveFrom, amount FROM monthly_fee_history ORDER BY effective_from ASC').all();
+  const sqmRates = await db.prepare('SELECT id, effective_from AS effectiveFrom, amount FROM sqm_rate_history ORDER BY effective_from ASC').all();
   return {
     buildingName: map.building_name || 'בניין הוועד',
     buildingAddress: map.building_address || '',
@@ -42,6 +43,7 @@ async function loadSettings(db) {
     ticketsEmailStatus: map.tickets_email_status || 'disabled',
     apartmentCountHistory: counts.results,
     monthlyFeeHistory: fees.results,
+    sqmRateHistory: sqmRates.results,
   };
 }
 

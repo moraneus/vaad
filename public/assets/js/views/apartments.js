@@ -1,6 +1,6 @@
 // Apartments management + per-apartment ledger
 
-import { getApartments, getPayments, getSettings, getOwners, upsertApartment, deleteApartment, deleteApartmentWithResult, upsertPayment, deletePayment, getAdjustments, getAdjustmentPayments, createAdjustment, deleteAdjustment, createAdjustmentPayment, deleteAdjustmentPayment, setFeeOverride, clearFeeOverride, createOwner, updateOwner, deleteOwner, adminResetApartmentPassword, adminResetOwnerPassword, refreshAll, getInfrastructureExpenses, getInfrastructureDemands, getInfrastructurePayments, createInfrastructurePayment, deleteInfrastructurePayment } from '../store.js';
+import { getApartments, getPayments, getSettings, getOwners, upsertApartment, deleteApartment, deleteApartmentWithResult, upsertPayment, deletePayment, getAdjustments, getAdjustmentPayments, createAdjustment, deleteAdjustment, createAdjustmentPayment, deleteAdjustmentPayment, setFeeOverride, clearFeeOverride, getApartmentFeeHistory, saveApartmentFee, removeApartmentFee, createOwner, updateOwner, deleteOwner, adminResetApartmentPassword, adminResetOwnerPassword, refreshAll, getInfrastructureExpenses, getInfrastructureDemands, getInfrastructurePayments, createInfrastructurePayment, deleteInfrastructurePayment } from '../store.js';
 import { wireLiveValidator, validatePassword } from '../password.js';
 import { api } from '../api.js';
 import { fmtCurrency, esc, fmtDate, valueAtMonth, todayISO, monthKey, parseMonthKey } from '../utils.js';
@@ -273,6 +273,10 @@ export function renderApartments() {
     const apt = getApartments().find(a => a.id === b.dataset.id);
     openApartmentDialog(apt);
   }));
+  document.querySelectorAll('[data-act="price-apt"]').forEach(b => b.addEventListener('click', () => {
+    const apt = getApartments().find(a => a.id === b.dataset.id);
+    openPricingDialog(apt);
+  }));
   document.querySelectorAll('[data-act="del-apt"]').forEach(b => b.addEventListener('click', async () => {
     if (!requireAdmin()) return;
     const apt = getApartments().find(a => a.id === b.dataset.id);
@@ -444,7 +448,9 @@ function renderAptRow(apt, year, isAdmin) {
   return `
     <tr>
       <td class="bulk-paid-col" style="display:none"><input type="checkbox" class="bulk-paid-cb" data-id="${apt.id}" /></td>
-      <td><strong>${esc(String(apt.number))}</strong></td>
+      <td><strong>${esc(String(apt.number))}</strong>${apt.assetType && apt.assetType !== 'apartment'
+        ? `<div class="badge" style="font-size:10px; margin-top:2px; display:inline-block">${esc(assetTypeLabel(apt))}</div>`
+        : ''}</td>
       <td>${residentCell}</td>
       <td>${residentPhones.length ? residentPhones.map(p => `<div><a href="tel:${esc(p.phone)}" class="muted">${esc(p.phone)}</a>${p.label ? `<span class="muted" style="font-size:11px"> · ${esc(p.label)}</span>` : ''}</div>`).join('') : '<span class="muted">—</span>'}${apt.email ? `<div class="muted" style="font-size:11px; direction:ltr; text-align:start"><a href="mailto:${esc(apt.email)}" class="muted">${esc(apt.email)}</a></div>` : ''}</td>
       <td><div style="display:flex; gap:3px">${dotsRow.join('')}</div></td>
@@ -479,6 +485,7 @@ function renderAptRow(apt, year, isAdmin) {
         <button class="btn btn--sm" data-act="view-apt" data-id="${apt.id}">${esc(t('apt.row.detail'))}</button>
         ${isAdmin ? `
           <button class="btn btn--sm btn--icon" data-act="edit-apt" data-id="${apt.id}" title="${esc(t('common.edit'))}">${Icon.edit}</button>
+          <button class="btn btn--sm btn--icon" data-act="price-apt" data-id="${apt.id}" title="${esc(t('apt.pricing.title'))}">₪</button>
           ${isRenter ? `<button class="btn btn--sm btn--icon" data-act="pw-apt" data-id="${apt.id}" title="${esc(t('pwMgr.tooltip'))}">🔑</button>` : ''}
           <button class="btn btn--sm btn--icon" data-act="replace-apt" data-id="${apt.id}" title="${esc(t('apt.replace.title'))}">↻</button>
           <button class="btn btn--sm btn--icon" data-act="del-apt" data-id="${apt.id}" title="${esc(t('common.delete'))}">${Icon.trash}</button>
@@ -489,22 +496,200 @@ function renderAptRow(apt, year, isAdmin) {
   `;
 }
 
+// Localized label for an apartment's asset type. 'other' shows its free text
+// when present, falling back to the generic label.
+function assetTypeLabel(apt) {
+  const type = apt?.assetType || 'apartment';
+  if (type === 'other') return apt?.assetTypeOther || t('apt.assetType.other');
+  return t('apt.assetType.' + type);
+}
+
+// Per-apartment versioned pricing editor (admin). Lists the existing pricing
+// entries (each effective from a month onward) and offers a form to add a new
+// one. Pricing precedence and the three modes are documented in fee-resolver.js.
+function openPricingDialog(apt) {
+  if (!requireAdmin()) return;
+  const s = getSettings();
+  const gr = valueAtMonth(s.sqmRateHistory, currentYear, 12);
+  const globalRateLabel = gr ? fmtCurrency(Number(gr.amount) || 0) : t('apt.pricing.noGlobalRate');
+
+  const describeRow = (row) => {
+    if (row.mode === 'fixed') return t('apt.pricing.summary.fixed', { amount: fmtCurrency(Number(row.fixedAmount) || 0) });
+    if (row.mode === 'area') {
+      const hasRate = row.ratePerSqm != null && row.ratePerSqm !== '';
+      const rate = hasRate ? fmtCurrency(Number(row.ratePerSqm) || 0) : `${globalRateLabel} (${t('apt.pricing.globalRate')})`;
+      return t('apt.pricing.summary.area', { area: row.areaSqm, rate });
+    }
+    return t('apt.pricing.summary.default');
+  };
+
+  const m = openModal({
+    title: t('apt.pricing.dialogTitle', { number: apt.number }),
+    body: `<div id="pricing-body"></div>`,
+    footer: `<button class="btn" data-act="close">${esc(t('common.close'))}</button>`,
+    size: 'md',
+  });
+
+  function render() {
+    const rows = getApartmentFeeHistory()
+      .filter(h => h.apartmentId === apt.id)
+      .sort((a, b) => String(a.effectiveFrom).localeCompare(String(b.effectiveFrom)));
+    const body = m.bodyEl.querySelector('#pricing-body');
+    body.innerHTML = `
+      <p class="muted" style="font-size:13px">${esc(t('apt.pricing.intro'))}</p>
+      <div class="callout" style="font-size:12px">${esc(t('apt.pricing.globalRateLabel'))}: <strong>${esc(globalRateLabel)}</strong> ${esc(t('apt.pricing.perSqm'))}</div>
+      ${rows.length ? `
+        <table class="table" style="margin:10px 0; width:100%">
+          <thead><tr><th>${esc(t('apt.pricing.col.from'))}</th><th>${esc(t('apt.pricing.col.mode'))}</th><th class="actions"></th></tr></thead>
+          <tbody>
+            ${rows.map(r => `
+              <tr>
+                <td>${esc(String(r.effectiveFrom).slice(0, 7))}</td>
+                <td>${esc(describeRow(r))}</td>
+                <td class="actions"><button class="btn btn--sm btn--icon" data-del="${esc(r.id)}" title="${esc(t('common.delete'))}">${Icon.trash}</button></td>
+              </tr>`).join('')}
+          </tbody>
+        </table>` : `<div class="muted" style="margin:10px 0">${esc(t('apt.pricing.empty'))}</div>`}
+
+      <div class="muted" style="font-size:13px; margin:14px 0 6px">${esc(t('apt.pricing.addHeading'))}</div>
+      <form id="pricing-form" class="form-grid">
+        <div class="field">
+          <label class="field__label">${esc(t('apt.pricing.field.from'))}</label>
+          <input class="input" name="from" type="month" value="${esc(todayISO().slice(0, 7))}" required />
+          <div class="field__hint">${esc(t('apt.pricing.field.from.hint'))}</div>
+        </div>
+        <div class="field" style="grid-column:1/-1">
+          <label class="field__label">${esc(t('apt.pricing.field.mode'))}</label>
+          <div class="segmented" role="radiogroup" id="mode-seg">
+            ${['default', 'fixed', 'area'].map((mo, i) => `
+              <label class="segmented__opt ${i === 0 ? 'segmented__opt--active' : ''}" data-mode="${mo}">
+                <input type="radio" name="mode" value="${mo}" ${i === 0 ? 'checked' : ''} style="display:none" />
+                ${esc(t('apt.pricing.mode.' + mo))}
+              </label>`).join('')}
+          </div>
+          <div class="field__hint" id="mode-hint">${esc(t('apt.pricing.mode.default.hint'))}</div>
+        </div>
+        <div class="field" id="fld-fixed" style="display:none">
+          <label class="field__label">${esc(t('apt.pricing.field.fixed'))}</label>
+          <input class="input" name="fixedAmount" type="number" min="0" step="0.01" />
+        </div>
+        <div class="field" id="fld-area" style="display:none">
+          <label class="field__label">${esc(t('apt.pricing.field.area'))}</label>
+          <input class="input" name="areaSqm" type="number" min="0" step="0.01" />
+        </div>
+        <div class="field" id="fld-rate" style="display:none">
+          <label class="field__label">${esc(t('apt.pricing.field.rate'))}</label>
+          <input class="input" name="ratePerSqm" type="number" min="0" step="0.01" placeholder="${esc(t('apt.pricing.field.rate.placeholder'))}" />
+          <div class="field__hint">${esc(t('apt.pricing.field.rate.hint'))}</div>
+        </div>
+        <div style="grid-column:1/-1">
+          <button type="button" class="btn btn--primary" id="pricing-save">${esc(t('apt.pricing.add'))}</button>
+        </div>
+      </form>
+    `;
+
+    const segs = body.querySelectorAll('.segmented__opt[data-mode]');
+    const fldFixed = body.querySelector('#fld-fixed');
+    const fldArea = body.querySelector('#fld-area');
+    const fldRate = body.querySelector('#fld-rate');
+    const modeHint = body.querySelector('#mode-hint');
+    const updateMode = (mode) => {
+      segs.forEach(seg => seg.classList.toggle('segmented__opt--active', seg.dataset.mode === mode));
+      fldFixed.style.display = mode === 'fixed' ? 'block' : 'none';
+      fldArea.style.display = mode === 'area' ? 'block' : 'none';
+      fldRate.style.display = mode === 'area' ? 'block' : 'none';
+      if (modeHint) modeHint.textContent = t('apt.pricing.mode.' + mode + '.hint');
+    };
+    segs.forEach(seg => seg.addEventListener('click', () => {
+      seg.querySelector('input').checked = true;
+      updateMode(seg.dataset.mode);
+    }));
+    updateMode('default');
+
+    body.querySelectorAll('[data-del]').forEach(btn => btn.addEventListener('click', async () => {
+      const ok = await confirmDialog({
+        title: t('apt.pricing.delete.title'),
+        message: t('apt.pricing.delete.message'),
+        confirmText: t('common.delete'), danger: true,
+      });
+      if (!ok) return;
+      await removeApartmentFee(btn.dataset.del);
+      toast(t('apt.pricing.deleted'), 'success');
+      render();
+    }));
+
+    body.querySelector('#pricing-save').addEventListener('click', async () => {
+      const f = body.querySelector('#pricing-form');
+      const data = Object.fromEntries(new FormData(f).entries());
+      if (!data.from) { toast(t('apt.pricing.fromRequired'), 'warning'); return; }
+      const effectiveFrom = data.from.length === 7 ? data.from + '-01' : data.from;
+      const mode = data.mode || 'default';
+      const payload = { apartmentId: apt.id, effectiveFrom, mode };
+      if (mode === 'fixed') {
+        const amt = Number(data.fixedAmount);
+        if (!Number.isFinite(amt) || amt < 0) { toast(t('apt.pricing.fixedInvalid'), 'warning'); return; }
+        payload.fixedAmount = amt;
+      } else if (mode === 'area') {
+        const area = Number(data.areaSqm);
+        if (!Number.isFinite(area) || area <= 0) { toast(t('apt.pricing.areaInvalid'), 'warning'); return; }
+        payload.areaSqm = area;
+        if (data.ratePerSqm !== '' && data.ratePerSqm != null) {
+          const rate = Number(data.ratePerSqm);
+          if (!Number.isFinite(rate) || rate < 0) { toast(t('apt.pricing.rateInvalid'), 'warning'); return; }
+          payload.ratePerSqm = rate;
+        }
+      }
+      try {
+        await saveApartmentFee(payload);
+        toast(t('apt.pricing.saved'), 'success');
+        render();
+      } catch (e) {
+        toast(String(e.message || e), 'error');
+      }
+    });
+  }
+
+  m.footerEl.querySelector('[data-act="close"]').addEventListener('click', () => m.close());
+  render();
+}
+
 function openApartmentDialog(apt = null) {
   if (!requireAdmin()) return;
   const isEdit = !!apt;
   const occupantType = apt?.occupantType || 'owner';
   const owners = [...getOwners()].sort((a, b) => String(a.name).localeCompare(String(b.name), 'he'));
   const currentOwnerId = apt?.ownerId || '';
+  const assetType = apt?.assetType || 'apartment';
+  const assetOther = apt?.assetTypeOther || '';
+  const ASSET_OPTS = ['apartment', 'office', 'store', 'other'];
 
   const m = openModal({
     title: isEdit ? t('apt.dialog.edit') : t('apt.dialog.add'),
     body: `
       <form id="apt-form" class="form-grid" autocomplete="off">
+        <!-- Asset type — chosen first because it governs the identifier rule
+             below (apartments are digits-only; offices/stores/other allow
+             alphanumeric IDs like "A1"). -->
+        <div class="field" style="grid-column:1/-1">
+          <label class="field__label">${esc(t('apt.field.assetType'))}</label>
+          <div class="segmented" role="radiogroup" id="asset-type-seg">
+            ${ASSET_OPTS.map(opt => `
+              <label class="segmented__opt ${assetType === opt ? 'segmented__opt--active' : ''}" data-asset="${opt}">
+                <input type="radio" name="assetType" value="${opt}" ${assetType === opt ? 'checked' : ''} style="display:none" />
+                ${esc(t('apt.assetType.' + opt))}
+              </label>`).join('')}
+          </div>
+        </div>
+        <div class="field" id="asset-other-field" style="grid-column:1/-1; display:${assetType === 'other' ? 'block' : 'none'}">
+          <label class="field__label">${esc(t('apt.field.assetTypeOther'))}</label>
+          <input class="input" name="assetTypeOther" maxlength="60" value="${esc(assetOther)}" placeholder="${esc(t('apt.field.assetTypeOther.placeholder'))}" />
+        </div>
+
         <div class="field field--required">
           <label class="field__label">${esc(t('apt.field.number'))}</label>
-          <input class="input" name="number" type="number" inputmode="numeric" min="1" step="1"
-                 pattern="[0-9]+" required value="${esc(apt?.number || '')}" />
-          <div class="field__hint">${esc(t('apt.field.numberHint'))}</div>
+          <input class="input" name="number" type="text" inputmode="text"
+                 required value="${esc(apt?.number || '')}" />
+          <div class="field__hint" id="number-hint">${esc(assetType === 'apartment' ? t('apt.field.numberHint') : t('apt.field.numberHint.asset'))}</div>
         </div>
         <div class="field">
           <label class="field__label">${esc(t('apt.field.activeFrom'))}</label>
@@ -595,6 +780,22 @@ function openApartmentDialog(apt = null) {
   }));
   updateOccupantUI(occupantType);
 
+  // Asset-type segmented control. Switching type toggles the free-text box
+  // (for 'other') and swaps the identifier hint (digits-only vs alphanumeric).
+  const assetSegs = m.bodyEl.querySelectorAll('.segmented__opt[data-asset]');
+  const assetOtherField = m.bodyEl.querySelector('#asset-other-field');
+  const numberHint = m.bodyEl.querySelector('#number-hint');
+  const updateAssetUI = (type) => {
+    assetSegs.forEach(seg => seg.classList.toggle('segmented__opt--active', seg.dataset.asset === type));
+    if (assetOtherField) assetOtherField.style.display = type === 'other' ? 'block' : 'none';
+    if (numberHint) numberHint.textContent = type === 'apartment' ? t('apt.field.numberHint') : t('apt.field.numberHint.asset');
+  };
+  assetSegs.forEach(seg => seg.addEventListener('click', () => {
+    seg.querySelector('input').checked = true;
+    updateAssetUI(seg.dataset.asset);
+  }));
+  updateAssetUI(assetType);
+
   // "Create new owner" sub-dialog: opens a small form, on save selects the
   // newly-created owner in the picker.
   m.bodyEl.querySelector('#new-owner-btn').addEventListener('click', () => {
@@ -621,11 +822,17 @@ function openApartmentDialog(apt = null) {
     const f = m.bodyEl.querySelector('#apt-form');
     const data = Object.fromEntries(new FormData(f).entries());
     if (!data.number) { toast(t('apt.numberRequired'), 'warning'); return; }
-    // Apartment number must be a positive integer — the bulk-paid feature,
-    // numeric sorting, and login dropdown all assume it. Reject any non-digit
-    // input here so the constraint is visible to the admin immediately.
-    if (!/^\d+$/.test(String(data.number).trim()) || Number(data.number) < 1) {
-      toast(t('apt.numberMustBeDigits'), 'warning');
+    // Identifier rule depends on asset type. Apartments stay digits-only (the
+    // bulk-paid feature, numeric sorting, and login dropdown assume it).
+    // Offices/stores/other may use alphanumeric IDs like "A1" / "Shop-3".
+    const num = String(data.number).trim();
+    if (data.assetType === 'apartment' || !data.assetType) {
+      if (!/^\d+$/.test(num) || Number(num) < 1) {
+        toast(t('apt.numberMustBeDigits'), 'warning');
+        return;
+      }
+    } else if (!/^[A-Za-z0-9][A-Za-z0-9\- ]*$/.test(num)) {
+      toast(t('apt.numberMustBeAlnum'), 'warning');
       return;
     }
     if (!data.ownerId) { toast(t('apt.ownerRequired'), 'warning'); return; }
@@ -657,6 +864,8 @@ function openApartmentDialog(apt = null) {
         email: residentEmail,
         ownerId: data.ownerId,
         occupantType: data.occupantType,
+        assetType: data.assetType || 'apartment',
+        assetTypeOther: data.assetTypeOther || '',
       });
       const aptId = apt?.id || saved?.id;
       if (aptId && residentEmail !== oldEmail) {

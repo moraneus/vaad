@@ -82,6 +82,13 @@ export const api = {
   deleteCountHistory: (id) => call(`/api/settings/count-history?id=${encodeURIComponent(id)}`, opts('DELETE')),
   saveFeeHistory: (payload) => call('/api/settings/fee-history', opts('POST', payload)),
   deleteFeeHistory: (id) => call(`/api/settings/fee-history?id=${encodeURIComponent(id)}`, opts('DELETE')),
+  saveSqmRateHistory: (payload) => call('/api/settings/sqm-rate-history', opts('POST', payload)),
+  deleteSqmRateHistory: (id) => call(`/api/settings/sqm-rate-history?id=${encodeURIComponent(id)}`, opts('DELETE')),
+
+  // Per-apartment versioned pricing
+  apartmentFeeHistory: () => call('/api/apartment-fee-history'),
+  saveApartmentFeeHistory: (payload) => call('/api/apartment-fee-history', opts('POST', payload)),
+  deleteApartmentFeeHistory: (id) => call(`/api/apartment-fee-history?id=${encodeURIComponent(id)}`, opts('DELETE')),
 
   // Apartments
   apartments: () => call('/api/apartments'),
@@ -199,6 +206,12 @@ export const api = {
   createAdjustmentPayment: (payload) => call('/api/adjustment-payments', opts('POST', payload)),
   deleteAdjustmentPayment: (id) => call(`/api/adjustment-payments?id=${encodeURIComponent(id)}`, opts('DELETE')),
 
+  // Building-level income — not tied to any apartment (זיכוי, roof rent, ...)
+  otherIncome: () => call('/api/other-income'),
+  createOtherIncome: (payload) => call('/api/other-income', opts('POST', payload)),
+  updateOtherIncome: (id, payload) => call(`/api/other-income?id=${encodeURIComponent(id)}`, opts('PUT', payload)),
+  deleteOtherIncome: (id) => call(`/api/other-income?id=${encodeURIComponent(id)}`, opts('DELETE')),
+
   // Receipts
   receipts: (apartmentId) => {
     const qs = apartmentId ? `?apartmentId=${encodeURIComponent(apartmentId)}` : '';
@@ -281,12 +294,14 @@ const cache = {
   adjustments: [],
   adjustmentPayments: [],
   feeOverrides: [],
+  apartmentFeeHistory: [],
   owners: [],
   infrastructureExpenses: [],
   infrastructureDemands: [],
   infrastructurePayments: [],
   vaadMembers: [],
   tickets: [],
+  otherIncome: [],
 };
 
 const subscribers = new Set();
@@ -303,7 +318,7 @@ export async function refreshSession() {
 
 export async function refreshAll() {
   if (!cache.session?.loggedIn) return;
-  const [settings, apt, pay, exp, expPay, con, docs, rems, adj, adjPay, ov, owners, infE, infD, infP, vm, tk] = await Promise.all([
+  const [settings, apt, pay, exp, expPay, con, docs, rems, adj, adjPay, ov, aptFee, owners, infE, infD, infP, vm, tk, oInc] = await Promise.all([
     api.getSettings().catch(() => null),
     api.apartments().catch(() => ({ apartments: [] })),
     api.payments().catch(() => ({ payments: [] })),
@@ -315,12 +330,14 @@ export async function refreshAll() {
     api.adjustments().catch(() => ({ adjustments: [] })),
     api.adjustmentPayments().catch(() => ({ payments: [] })),
     api.feeOverrides().catch(() => ({ overrides: [] })),
+    api.apartmentFeeHistory().catch(() => ({ history: [] })),
     api.owners().catch(() => ({ owners: [] })),
     api.infrastructureExpenses().catch(() => ({ expenses: [] })),
     api.infrastructureDemands().catch(() => ({ demands: [] })),
     api.infrastructurePayments().catch(() => ({ payments: [] })),
     api.vaadMembers().catch(() => ({ members: [] })),
     api.tickets().catch(() => ({ tickets: [] })),
+    api.otherIncome().catch(() => ({ otherIncome: [] })),
   ]);
   cache.settings = settings;
   // Sync the global display-decimals preference with whatever the admin
@@ -336,12 +353,14 @@ export async function refreshAll() {
   cache.adjustments = adj.adjustments || [];
   cache.adjustmentPayments = adjPay.payments || [];
   cache.feeOverrides = ov.overrides || [];
+  cache.apartmentFeeHistory = aptFee.history || [];
   cache.owners = owners.owners || [];
   cache.infrastructureExpenses = infE.expenses || [];
   cache.infrastructureDemands = infD.demands || [];
   cache.infrastructurePayments = infP.payments || [];
   cache.vaadMembers = vm.members || [];
   cache.tickets = tk.tickets || [];
+  cache.otherIncome = oInc.otherIncome || [];
   notify();
 }
 
@@ -357,9 +376,11 @@ export const getReminders = () => cache.reminders;
 export const getAdjustments = () => cache.adjustments;
 export const getAdjustmentPayments = () => cache.adjustmentPayments;
 export const getFeeOverrides = () => cache.feeOverrides;
+export const getApartmentFeeHistory = () => cache.apartmentFeeHistory;
 export const getOwners = () => cache.owners;
 export const getInfrastructureExpenses = () => cache.infrastructureExpenses;
 export const getInfrastructureDemands = () => cache.infrastructureDemands;
 export const getInfrastructurePayments = () => cache.infrastructurePayments;
+export const getOtherIncome = () => cache.otherIncome;
 export const getVaadMembers = () => cache.vaadMembers;
 export const getTickets = () => cache.tickets;

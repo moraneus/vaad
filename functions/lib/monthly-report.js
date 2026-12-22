@@ -3,6 +3,7 @@
 
 import { sendBatchEmail, emailEnabled, emailFooter } from './email.js';
 import { logAudit } from './audit.js';
+import { resolveApartmentFee, feeValueAtMonth } from './fee-resolver.js';
 
 const HE_MONTHS = ['ינואר', 'פברואר', 'מרץ', 'אפריל', 'מאי', 'יוני', 'יולי', 'אוגוסט', 'ספטמבר', 'אוקטובר', 'נובמבר', 'דצמבר'];
 
@@ -75,6 +76,25 @@ async function buildReportData(db, year, month) {
       WHERE substr(ap.paid_on, 1, 7) = ?`
   ).bind(`${year}-${String(month).padStart(2, '0')}`).all().then(r => r.results || []);
 
+  // Infrastructure payments are per-apartment money in. They key on demand_id,
+  // so join through infrastructure_demands to reach the apartment. Previously
+  // omitted entirely, which understated both the per-apartment rows and the
+  // reported income whenever residents paid an infrastructure demand.
+  const infrastructurePayments = await db.prepare(
+    `SELECT ip.amount, idm.apartment_id AS apartmentId
+       FROM infrastructure_payments ip
+       JOIN infrastructure_demands idm ON idm.id = ip.demand_id
+      WHERE substr(ip.paid_on, 1, 7) = ?`
+  ).bind(`${year}-${String(month).padStart(2, '0')}`).all().then(r => r.results || []);
+
+  // Building-level income (זיכוי, roof rent, …) belongs to no apartment, so it
+  // never enters paidByApt and never affects the collection percentage. It is
+  // real money in, so it does count toward the balance.
+  const otherIncomeRow = await db.prepare(
+    `SELECT SUM(amount) AS total FROM other_income WHERE substr(received_on, 1, 7) = ?`
+  ).bind(`${year}-${String(month).padStart(2, '0')}`).first();
+  const otherIncome = Number(otherIncomeRow?.total || 0);
+
   const paidByApt = new Map();
   for (const p of monthlyPayments) {
     paidByApt.set(p.apartmentId, (paidByApt.get(p.apartmentId) || 0) + Number(p.total || 0));
@@ -82,7 +102,16 @@ async function buildReportData(db, year, month) {
   for (const p of adjustmentPayments) {
     paidByApt.set(p.apartmentId, (paidByApt.get(p.apartmentId) || 0) + Number(p.amount || 0));
   }
-  const totalIncome = [...paidByApt.values()].reduce((a, b) => a + b, 0);
+  for (const p of infrastructurePayments) {
+    paidByApt.set(p.apartmentId, (paidByApt.get(p.apartmentId) || 0) + Number(p.amount || 0));
+  }
+  // Monthly fees alone — the only figure directly comparable to expectedIncome,
+  // which resolves monthly fees and nothing else. The collection percentage is
+  // computed from this rather than from totalIncome, so one-off adjustments,
+  // infrastructure demands and building income can't push it past 100% while
+  // residents still owe money.
+  const feesPaid = monthlyPayments.reduce((s, p) => s + Number(p.total || 0), 0);
+  const totalIncome = [...paidByApt.values()].reduce((a, b) => a + b, 0) + otherIncome;
 
   const expensePayments = await db.prepare(
     `SELECT SUM(amount) AS total FROM expense_payments WHERE year = ? AND month = ?`
@@ -90,21 +119,45 @@ async function buildReportData(db, year, month) {
   const totalExpenses = Number(expensePayments?.total || 0);
 
   const targetDate = `${year}-${String(month).padStart(2, '0')}-01`;
-  const feeRow = await db.prepare(
-    `SELECT amount FROM monthly_fee_history WHERE effective_from <= ? ORDER BY effective_from DESC LIMIT 1`
-  ).bind(targetDate).first();
   const cntRow = await db.prepare(
     `SELECT count FROM apartment_count_history WHERE effective_from <= ? ORDER BY effective_from DESC LIMIT 1`
   ).bind(targetDate).first();
-  const globalFee = Number(feeRow?.amount || 0);
   const cnt = Number(cntRow?.count || 0);
-  // Per-apartment overrides for this month replace the global fee for those
-  // specific apartments. Sum: (overridden apt fees) + (remaining apartments × global fee).
+
+  // Expected income mirrors the client (calc.js → fee-resolver.js): each
+  // apartment resolves through override → per-apartment versioned pricing
+  // (fixed / area×rate) → global monthly fee. Apartments counted by
+  // apartment_count_history but not present as rows fall back to the global fee.
+  const monthlyFeeHistory = await db.prepare(
+    `SELECT effective_from AS effectiveFrom, amount FROM monthly_fee_history`
+  ).all().then(r => r.results || []);
+  const sqmRateHistory = await db.prepare(
+    `SELECT effective_from AS effectiveFrom, amount FROM sqm_rate_history`
+  ).all().then(r => r.results || []);
+  const apartmentFeeHistory = await db.prepare(
+    `SELECT apartment_id AS apartmentId, effective_from AS effectiveFrom, mode,
+            fixed_amount AS fixedAmount, area_sqm AS areaSqm, rate_per_sqm AS ratePerSqm
+       FROM apartment_fee_history`
+  ).all().then(r => r.results || []);
   const overrides = await db.prepare(
-    `SELECT amount FROM apartment_monthly_fee_overrides WHERE year = ? AND month = ?`
+    `SELECT apartment_id AS apartmentId, year, month, amount FROM apartment_monthly_fee_overrides WHERE year = ? AND month = ?`
   ).bind(year, month).all().then(r => r.results || []);
-  const overrideSum = overrides.reduce((s, o) => s + Number(o.amount || 0), 0);
-  const expectedIncome = overrideSum + Math.max(0, cnt - overrides.length) * globalFee;
+
+  let expectedIncome = 0;
+  let identified = 0;
+  for (const a of apts) {
+    if (identified >= cnt) break;
+    expectedIncome += resolveApartmentFee({
+      apartmentId: a.id, year, month,
+      overrides, apartmentFeeHistory, monthlyFeeHistory, sqmRateHistory,
+    });
+    identified++;
+  }
+  if (identified < cnt) {
+    const feeRow = feeValueAtMonth(monthlyFeeHistory, year, month);
+    const globalFee = feeRow ? Number(feeRow.amount) || 0 : 0;
+    expectedIncome += (cnt - identified) * globalFee;
+  }
 
   const expenseDetails = await db.prepare(
     `SELECT e.name, e.category, ep.amount, ep.paid_on AS paidOn
@@ -123,6 +176,8 @@ async function buildReportData(db, year, month) {
     year, month,
     monthLabel: `${HE_MONTHS[month - 1]} ${year}`,
     totalIncome,
+    feesPaid,
+    otherIncome,
     totalExpenses,
     expectedIncome,
     expenseDetails,
@@ -135,7 +190,10 @@ async function buildReportData(db, year, month) {
 function renderReportHtml(d) {
   const fmt = (n) => new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 }).format(Number(n) || 0);
   const balance = d.totalIncome - d.totalExpenses;
-  const collectionPct = d.expectedIncome > 0 ? Math.round((d.totalIncome / d.expectedIncome) * 100) : 0;
+  // Compare like with like: monthly fees paid against monthly fees expected.
+  // Falls back to totalIncome for reports generated before feesPaid existed.
+  const paidForRate = d.feesPaid != null ? d.feesPaid : d.totalIncome;
+  const collectionPct = d.expectedIncome > 0 ? Math.round((paidForRate / d.expectedIncome) * 100) : 0;
 
   const expenseRows = d.expenseDetails.map(e => `
     <tr>

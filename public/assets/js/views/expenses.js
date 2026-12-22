@@ -4,7 +4,7 @@ import { getExpenses, upsertExpense, deleteExpense, addExpenseRate, removeExpens
 import { api } from '../api.js';
 import { fmtCurrency, esc, fmtDate, formatBytes, todayISO, sortHistory, monthKey, parseMonthKey, isMonthInRange, downloadBlob } from '../utils.js';
 import { t, monthName } from '../i18n.js';
-import { knownCategories, expenseStatusForMonth, availableYears, expenseDerivedStatus } from '../calc.js';
+import { knownCategories, expenseStatusForMonth, expenseGroupStatusForMonth, availableYears, expenseDerivedStatus } from '../calc.js';
 import { setHTML, renderPageHeader, renderEmpty, openModal, confirmDialog, toast, requireAdmin, Icon, refreshBell } from '../ui.js';
 import { getSession } from '../store.js';
 import { openReminderDialog } from './reminders.js';
@@ -269,6 +269,25 @@ export function renderExpenses() {
   };
   document.querySelectorAll('[data-act="freeze-exp"]').forEach(b => b.addEventListener('click', () => toggleFrozen(b.dataset.id, true)));
   document.querySelectorAll('[data-act="unfreeze-exp"]').forEach(b => b.addEventListener('click', () => toggleFrozen(b.dataset.id, false)));
+  // End an expense for good: keep every recorded payment, stop demanding
+  // money from the month after the one the admin picks. Used when a
+  // contract runs out or a supplier is swapped mid-run.
+  document.querySelectorAll('[data-act="close-exp"]').forEach(b => b.addEventListener('click', () => {
+    const e = getExpenses().find(x => x.id === b.dataset.id);
+    if (e) openCloseExpenseDialog(e);
+  }));
+  document.querySelectorAll('[data-act="reopen-exp"]').forEach(b => b.addEventListener('click', async () => {
+    if (!requireAdmin()) return;
+    const e = getExpenses().find(x => x.id === b.dataset.id);
+    if (!e) return;
+    const ok = await confirmDialog({ title: t('exp.reopen.title'), message: t('exp.reopen.message'), confirmText: t('exp.row.reopen') });
+    if (!ok) return;
+    try {
+      await upsertExpense({ ...e, status: 'active' });
+      toast(t('exp.reopened'), 'success');
+      renderExpenses();
+    } catch (err) { toast(err.message || t('common.error'), 'danger'); }
+  }));
   document.querySelectorAll('[data-act="rates"]').forEach(b => b.addEventListener('click', () => {
     const e = getExpenses().find(x => x.id === b.dataset.id);
     openRatesDialog(e);
@@ -279,7 +298,29 @@ export function renderExpenses() {
   }));
   document.querySelectorAll('[data-act="ledger"]').forEach(b => b.addEventListener('click', () => {
     const e = getExpenses().find(x => x.id === b.dataset.id);
-    openExpenseLedger(e);
+    if (!e) return;
+    openExpenseLedger({ name: e.name, expenses: [e] });
+  }));
+
+  // Group ledger — resolves members from the FULL expense list, not the
+  // filtered one, so narrowing the list's date range doesn't shrink the
+  // ledger back down to a single month.
+  document.querySelectorAll('[data-act="group-ledger"]').forEach(b => b.addEventListener('click', () => {
+    const key = b.dataset.key;
+    const members = getExpenses().filter(e => expGroupKey(e.name) === key);
+    if (!members.length) return;
+    openExpenseLedger({ name: members[0].name, expenses: members });
+  }));
+
+  document.querySelectorAll('[data-act="group-add-month"]').forEach(b => b.addEventListener('click', () => {
+    const members = getExpenses().filter(e => expGroupKey(e.name) === b.dataset.key);
+    if (!members.length) return;
+    openAddMonthDialog(members[0].name, () => renderExpenses());
+  }));
+  document.querySelectorAll('[data-act="row-add-month"]').forEach(b => b.addEventListener('click', () => {
+    const e = getExpenses().find(x => x.id === b.dataset.id);
+    if (!e) return;
+    openAddMonthDialog(e.name, () => renderExpenses());
   }));
 
   // ----- Inline expand row for monthly expenses -----
@@ -387,17 +428,27 @@ function rewireInlinePaymentHandlers(host, exp, isAdmin, refresh) {
   host.querySelectorAll('[data-act="exp-unfreeze-pay"]').forEach(b => b.addEventListener('click', () => togglePaymentFrozen(b.dataset.pid, false)));
 }
 
-function openExpenseLedger(exp) {
+// `group` is { name, expenses[] }. A single-member group is the per-row case
+// and behaves exactly as before.
+function openExpenseLedger(group) {
   const session = getSession();
   const isAdmin = session.role === 'admin';
+  const memberIds = group.expenses.map(e => e.id);
+  const isGroup = memberIds.length > 1;
   let ledgerYear = new Date().getFullYear();
 
+  // Re-resolve from the store on every refresh so a payment recorded inside
+  // the dialog is reflected without reopening it.
+  const currentMembers = () => getExpenses().filter(e => memberIds.includes(e.id));
+
   const m = openModal({
-    title: t('exp.ledger.title', { name: exp.name }),
+    title: isGroup
+      ? t('exp.ledger.groupTitle', { name: group.name, n: memberIds.length })
+      : t('exp.ledger.title', { name: group.name }),
     size: 'lg',
     body: '<div id="ledger-content"></div>',
     footer: `
-      ${isAdmin ? `<button class="btn btn--primary" data-act="add-pay">${Icon.plus} ${esc(t('exp.ledger.markPaid'))}</button>` : ''}
+      ${isAdmin && !isGroup ? `<button class="btn btn--primary" data-act="add-pay">${Icon.plus} ${esc(t('exp.ledger.markPaid'))}</button>` : ''}
       <button class="btn" data-act="close">${esc(t('common.close'))}</button>
     `,
   });
@@ -405,10 +456,11 @@ function openExpenseLedger(exp) {
 
   const refresh = () => {
     const c = m.bodyEl.querySelector('#ledger-content');
+    const members = currentMembers();
     let totalExpected = 0, totalActual = 0;
     const rows = [];
     for (let mn = 1; mn <= 12; mn++) {
-      const st = expenseStatusForMonth(exp.id, ledgerYear, mn);
+      const st = expenseGroupStatusForMonth(members, ledgerYear, mn);
       totalExpected += st.expected;
       totalActual += st.actual;
       const badge =
@@ -416,9 +468,14 @@ function openExpenseLedger(exp) {
         st.status === 'partial' ? `<span class="badge badge--warning">${esc(t('reports.expense.partial'))}</span>` :
         st.status === 'unpaid' ? `<span class="badge badge--danger">${esc(t('reports.expense.unpaid'))}</span>` :
         '<span class="muted">—</span>';
-      const remaining = st.expected - st.actual;
-      const quickBtn = isAdmin && remaining > 0
-        ? `<button class="btn btn--sm btn--accent" data-act="quick-epay" data-y="${ledgerYear}" data-m="${mn}" data-amt="${remaining}" title="${esc(t('exp.ledger.quickPay'))}">✓ ${esc(t('exp.ledger.quickPay'))} (${fmtCurrency(remaining)})</button>`
+      // One quick-pay button per member still owing this month — in practice
+      // exactly one, since a month belongs to a single member row. The button
+      // carries its own expense id so the payment lands on the right row.
+      const quickBtns = isAdmin
+        ? st.perExpense
+            .filter(x => x.remaining > 0)
+            .map(x => `<button class="btn btn--sm btn--accent" data-act="quick-epay" data-eid="${esc(x.expense.id)}" data-y="${ledgerYear}" data-m="${mn}" data-amt="${x.remaining}" title="${esc(t('exp.ledger.quickPay'))}">✓ ${esc(t('exp.ledger.quickPay'))} (${fmtCurrency(x.remaining)})</button>`)
+            .join('')
         : '';
       rows.push(`
         <tr>
@@ -428,7 +485,7 @@ function openExpenseLedger(exp) {
           <td>${badge}</td>
           <td>
             <div class="vstack" style="gap:6px">
-              ${quickBtn}
+              ${quickBtns}
               ${st.payments.map(p => `
                 <div class="hstack" style="gap:6px; font-size:13px">
                   <span>${fmtCurrency(p.amount)} · ${fmtDate(p.paidOn)}</span>
@@ -476,15 +533,18 @@ function openExpenseLedger(exp) {
       try { await deleteExpensePayment(b.dataset.pid); toast(t('exp.payment.deleted'), 'success'); refresh(); renderExpenses(); }
       catch (err) { toast(err.message || t('common.error'), 'danger'); }
     }));
-    // Quick mark-as-paid: one-click record of remaining amount with today's date.
+    // Quick mark-as-paid: one-click record of the remaining amount with
+    // today's date, against the member that owns this month.
     c.querySelectorAll('[data-act="quick-epay"]').forEach(b => b.addEventListener('click', async () => {
       if (!requireAdmin()) return;
       b.disabled = true;
+      const expenseId = b.dataset.eid;
       const year = Number(b.dataset.y);
       const month = Number(b.dataset.m);
       const amount = Number(b.dataset.amt);
+      const member = currentMembers().find(x => x.id === expenseId);
       try {
-        await upsertExpensePayment({ expenseId: exp.id, year, month, amount, paidOn: todayISO(), method: exp.defaultMethod || 'bank' });
+        await upsertExpensePayment({ expenseId, year, month, amount, paidOn: todayISO(), method: member?.defaultMethod || 'bank' });
         toast(t('exp.ledger.quickPay.recorded', { amount: fmtCurrency(amount) }), 'success');
         refresh();
         renderExpenses();
@@ -497,7 +557,166 @@ function openExpenseLedger(exp) {
   refresh();
 
   m.footerEl.querySelector('[data-act="add-pay"]')?.addEventListener('click', () => {
-    openExpensePaymentDialog(exp, () => { refresh(); renderExpenses(); }, ledgerYear);
+    const only = currentMembers()[0];
+    if (!only) return;
+    openExpensePaymentDialog(only, () => { refresh(); renderExpenses(); }, ledgerYear);
+  });
+}
+
+// Quick-add of the next month under an existing name-group. Everything except
+// date and amount is inherited from the group's most recent member, so the
+// recurring "the bill arrived" case is two fields rather than a full form.
+function openAddMonthDialog(groupName, onSaved) {
+  if (!requireAdmin()) return;
+  const key = expGroupKey(groupName);
+  const members = getExpenses().filter(e => expGroupKey(e.name) === key);
+  if (!members.length) return;
+
+  // Parent = the most recent member by date. One-off-like rows carry
+  // oneOffDate; startDate is the fallback for anything else.
+  const dateOf = (e) => e.oneOffDate || e.startDate || '';
+  const parent = members.slice().sort((a, b) => String(dateOf(b)).localeCompare(String(dateOf(a))))[0];
+  const logicalType = parent.subtype || parent.type;
+
+  // Same day-of-month as the parent, one month on, clamped to the target
+  // month's last day so a 31st doesn't spill into the month after.
+  const nextMonthISO = (iso) => {
+    const d = iso ? new Date(iso) : new Date();
+    const day = d.getDate();
+    const y = d.getFullYear();
+    const mIdx = d.getMonth() + 1;
+    const lastDay = new Date(y, mIdx + 1, 0).getDate();
+    const target = new Date(y, mIdx, Math.min(day, lastDay));
+    const yy = target.getFullYear();
+    const mm = String(target.getMonth() + 1).padStart(2, '0');
+    const dd = String(target.getDate()).padStart(2, '0');
+    return `${yy}-${mm}-${dd}`;
+  };
+
+  const monthHasEntry = (iso) => {
+    if (!iso) return false;
+    const d = new Date(iso);
+    return members.some(e => {
+      if (!e.oneOffDate) return false;
+      const od = new Date(e.oneOffDate);
+      return od.getFullYear() === d.getFullYear() && od.getMonth() === d.getMonth();
+    });
+  };
+
+  const inheritLine = [
+    parent.category || '—',
+    t('exp.type.' + logicalType),
+    paymentMethodLabel(parent.defaultMethod),
+  ].join(' · ');
+
+  const m = openModal({
+    title: t('exp.group.addMonth.title', { name: parent.name }),
+    body: `
+      <form id="add-month-form" class="vstack" style="gap:12px">
+        <div class="muted" style="font-size:13px">${esc(inheritLine)}</div>
+        <div class="field field--required">
+          <label class="field__label">${esc(t('exp.field.oneoffDate'))}</label>
+          <input class="input" type="date" name="oneOffDate" value="${esc(nextMonthISO(dateOf(parent)))}" required />
+          <div class="field__hint" id="add-month-dup" style="display:none; color:var(--c-warning)">${esc(t('exp.group.addMonth.duplicate'))}</div>
+        </div>
+        <div class="field field--required">
+          <label class="field__label">${esc(t('exp.field.amount'))}</label>
+          <input class="input" type="number" name="amount" step="0.01" min="0" required />
+        </div>
+        <div class="field">
+          <label class="field__label">${esc(t('exp.payment.field.files'))}</label>
+          <div id="add-month-queue" style="display:flex; flex-direction:column; gap:6px; margin-top:8px"></div>
+          <div style="margin-top:8px">
+            <input type="file" id="add-month-files-input" accept="image/*,application/pdf" multiple style="display:none" />
+            <button type="button" class="btn btn--sm" id="add-month-files-btn">${Icon.upload} ${esc(t('exp.dialog.addFiles'))}</button>
+          </div>
+        </div>
+      </form>
+    `,
+    footer: `
+      <button class="btn" data-act="cancel">${esc(t('common.cancel'))}</button>
+      <button class="btn btn--primary" data-act="save">${esc(t('common.add'))}</button>
+    `,
+  });
+
+  // Live duplicate hint — a month may legitimately carry two charges, so this
+  // warns without blocking.
+  const dateEl = m.bodyEl.querySelector('input[name="oneOffDate"]');
+  const dupEl = m.bodyEl.querySelector('#add-month-dup');
+  const syncDup = () => { dupEl.style.display = monthHasEntry(dateEl.value) ? 'block' : 'none'; };
+  dateEl.addEventListener('change', syncDup);
+  syncDup();
+
+  // File queue — same shape as the payment dialog's.
+  const pendingFiles = [];
+  const queueEl = m.bodyEl.querySelector('#add-month-queue');
+  const fileInput = m.bodyEl.querySelector('#add-month-files-input');
+  const renderQueue = () => {
+    if (!pendingFiles.length) { setHTML(queueEl, ''); return; }
+    setHTML(queueEl, `
+      <div class="muted" style="font-size:12px">${esc(t('exp.dialog.filesPending', { n: pendingFiles.length }))}</div>
+      ${pendingFiles.map((entry, i) => `
+        <div class="hstack" style="border:1px solid var(--c-border); padding:6px 10px; border-radius:8px; font-size:13px; gap:8px">
+          <span title="${esc(entry.file.name)}">${Icon.document}</span>
+          <input class="input pending-name-input" type="text" data-i="${i}" value="${esc(entry.displayName)}" style="flex:1; min-width:120px; font-size:13px; padding:4px 8px" />
+          <button type="button" class="btn btn--sm btn--icon" data-rm-i="${i}" title="${esc(t('common.delete'))}">${Icon.trash}</button>
+        </div>
+      `).join('')}
+    `);
+    queueEl.querySelectorAll('[data-rm-i]').forEach(b => b.addEventListener('click', () => {
+      pendingFiles.splice(Number(b.dataset.rmI), 1);
+      renderQueue();
+    }));
+    queueEl.querySelectorAll('.pending-name-input').forEach(el => el.addEventListener('input', () => {
+      const i = Number(el.dataset.i);
+      if (pendingFiles[i]) pendingFiles[i].displayName = el.value;
+    }));
+  };
+  m.bodyEl.querySelector('#add-month-files-btn').addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', () => {
+    for (const f of fileInput.files || []) pendingFiles.push({ file: f, displayName: f.name });
+    fileInput.value = '';
+    renderQueue();
+  });
+
+  m.footerEl.querySelector('[data-act="cancel"]').addEventListener('click', () => m.close());
+  m.footerEl.querySelector('[data-act="save"]').addEventListener('click', async () => {
+    const f = m.bodyEl.querySelector('#add-month-form');
+    const data = Object.fromEntries(new FormData(f).entries());
+    if (!data.amount) { toast(t('exp.amountRequired'), 'warning'); return; }
+    if (!data.oneOffDate) { toast(t('exp.oneoffDateRequired'), 'warning'); return; }
+    const saveBtn = m.footerEl.querySelector('[data-act="save"]');
+    saveBtn.disabled = true;
+    try {
+      // Everything but date and amount is inherited. defaultMethod and
+      // contactId are included deliberately — the full form's name-autofill
+      // does not copy them.
+      const saved = await upsertExpense({
+        name: parent.name,
+        category: parent.category || '',
+        type: logicalType,
+        amount: Number(data.amount),
+        oneOffDate: data.oneOffDate,
+        notes: parent.notes || '',
+        status: 'active',
+        defaultMethod: parent.defaultMethod || '',
+        contactId: parent.contactId || '',
+      });
+      let uploadFails = 0;
+      const newId = saved?.id;
+      if (newId) {
+        for (const entry of pendingFiles) {
+          try { await uploadDocument(entry.file, { type: 'expense', id: newId }, entry.displayName); }
+          catch (err) { uploadFails++; toast(`${entry.file.name}: ${err.message || t('common.error')}`, 'danger'); }
+        }
+      }
+      if (uploadFails === 0) toast(t('exp.group.addMonth.added'), 'success');
+      m.close();
+      if (onSaved) onSaved();
+    } catch (err) {
+      toast(err.message || t('common.error'), 'danger');
+      saveBtn.disabled = false;
+    }
   });
 }
 
@@ -626,7 +845,7 @@ function openExpensePaymentDialog(exp, onSaved, defaultYear = new Date().getFull
       ${existingDocs.map(d => `
         <div class="hstack" style="border:1px solid var(--c-border); padding:6px 10px; border-radius:8px; font-size:13px; margin-bottom:4px; gap:6px">
           <span>${Icon.document}</span>
-          <span style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(d.displayName || d.name)}</span>
+          <span title="${esc(d.displayName || d.name)}" style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(d.displayName || d.name)}</span>
           <a class="btn btn--sm" href="/api/documents/${esc(d.id)}" target="_blank" rel="noopener" title="${esc(t('common.view'))}">${esc(t('common.view'))}</a>
           <a class="btn btn--sm btn--icon" href="/api/documents/${esc(d.id)}" download="${esc(d.displayName || d.name)}" title="${esc(t('common.download'))}">${Icon.download}</a>
           <button type="button" class="btn btn--sm btn--icon" data-del-doc="${esc(d.id)}" title="${esc(t('common.delete'))}">${Icon.trash}</button>
@@ -634,7 +853,7 @@ function openExpensePaymentDialog(exp, onSaved, defaultYear = new Date().getFull
       `).join('')}
     `);
     existingDocsEl.querySelectorAll('[data-del-doc]').forEach(b => b.addEventListener('click', async () => {
-      const ok = await confirmDialog({ title: t('common.delete'), message: t('docs.delete.confirm'), confirmText: t('common.delete'), danger: true });
+      const ok = await confirmDialog({ title: t('docs.delete.title'), message: t('docs.delete.message'), confirmText: t('common.delete'), danger: true });
       if (!ok) return;
       try {
         await deleteDocument(b.dataset.delDoc);
@@ -694,9 +913,109 @@ function openExpensePaymentDialog(exp, onSaved, defaultYear = new Date().getFull
   });
 }
 
+// Last calendar day of (year, month), as YYYY-MM-DD. Built in UTC and
+// formatted by hand so a negative local offset can't roll it back a day.
+function lastDayOfMonth(year, month) {
+  const d = new Date(Date.UTC(year, month, 0));
+  return `${year}-${String(month).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
+// "End expense" dialog. Ending is deliberately distinct from deleting and
+// from freezing: payments already recorded stay untouched, the expense keeps
+// reporting what it expected while it was running, and nothing further is
+// demanded after the chosen month. Choosing a month in the past is the
+// mid-run supplier swap — e.g. the cleaning company changed in November, so
+// the last month to charge is October.
+function openCloseExpenseDialog(exp) {
+  if (!requireAdmin()) return;
+  const now = new Date();
+  const curY = now.getFullYear();
+  const curM = now.getMonth() + 1;
+
+  // Selectable range: from the expense's first month through whichever is
+  // later, today or its current end date — so an admin can both cut a run
+  // short and let one that already lapsed stand.
+  const start = exp.startDate ? new Date(exp.startDate) : now;
+  let y = start.getFullYear();
+  let m = start.getMonth() + 1;
+  const endRef = exp.endDate ? new Date(exp.endDate) : null;
+  let lastY = curY, lastM = curM;
+  if (endRef && (endRef.getFullYear() * 12 + endRef.getMonth()) > (curY * 12 + curM - 1)) {
+    lastY = endRef.getFullYear();
+    lastM = endRef.getMonth() + 1;
+  }
+  const options = [];
+  while (y * 12 + m <= lastY * 12 + lastM) {
+    options.push({ y, m, key: monthKey(y, m) });
+    m++; if (m > 12) { m = 1; y++; }
+    if (options.length > 1200) break;
+  }
+  if (!options.length) options.push({ y: curY, m: curM, key: monthKey(curY, curM) });
+
+  // Default to the current month, or the latest available if the run is
+  // already over.
+  const defaultKey = options.some(o => o.key === monthKey(curY, curM))
+    ? monthKey(curY, curM)
+    : options[options.length - 1].key;
+
+  const m2 = openModal({
+    title: t('exp.close.title'),
+    body: `
+      <p class="muted" style="font-size:13px; margin-top:0">${esc(t('exp.close.intro'))}</p>
+      <div class="field">
+        <label class="field__label">${esc(t('exp.close.lastMonth'))}</label>
+        <select class="select" id="close-exp-month">
+          ${options.map(o => `<option value="${o.key}" ${o.key === defaultKey ? 'selected' : ''}>${esc(monthName(o.m))} ${o.y}</option>`).join('')}
+        </select>
+      </div>
+      <div id="close-exp-warning"></div>
+    `,
+    footer: `
+      <button class="btn" data-act="cancel">${esc(t('common.cancel'))}</button>
+      <button class="btn btn--primary" data-act="confirm">${esc(t('exp.close.confirm'))}</button>
+    `,
+  });
+  if (!m2) return;
+
+  // Months inside the kept range that were never fully covered. Ending the
+  // expense writes that shortfall off for good, so it is named up front
+  // rather than discovered later in a report.
+  const renderWarning = () => {
+    const { year, month } = parseMonthKey(m2.bodyEl.querySelector('#close-exp-month').value);
+    const short = [];
+    let wy = start.getFullYear(), wm = start.getMonth() + 1;
+    while (wy * 12 + wm <= year * 12 + month) {
+      const st = expenseStatusForMonth(exp.id, wy, wm);
+      if (st.expected > 0 && st.actual < st.expected) short.push(`${monthName(wm)} ${wy}`);
+      wm++; if (wm > 12) { wm = 1; wy++; }
+      if (short.length > 60) break;
+    }
+    const el = m2.bodyEl.querySelector('#close-exp-warning');
+    setHTML(el, short.length
+      ? `<p class="muted" style="font-size:12px; color:var(--c-warning, #92400e)">${esc(t('exp.close.unpaidWarning', { months: short.join(', ') }))}</p>`
+      : '');
+  };
+  renderWarning();
+  m2.bodyEl.querySelector('#close-exp-month').addEventListener('change', renderWarning);
+
+  m2.footerEl.querySelector('[data-act="cancel"]').addEventListener('click', () => m2.close());
+  m2.footerEl.querySelector('[data-act="confirm"]').addEventListener('click', async () => {
+    const { year, month } = parseMonthKey(m2.bodyEl.querySelector('#close-exp-month').value);
+    try {
+      await upsertExpense({ ...exp, endDate: lastDayOfMonth(year, month), status: 'closed' });
+      toast(t('exp.closed'), 'success');
+      m2.close();
+      renderExpenses();
+    } catch (err) { toast(err.message || t('common.error'), 'danger'); }
+  });
+}
+
 function renderExpenseRow(e, isAdmin, groupCtx = null) {
   const derived = expenseDerivedStatus(e);
   const isFrozen = derived === 'frozen';
+  // Only recurring expenses can be ended — a one-off has nothing to stop.
+  const isRecurring = e.type === 'monthly' || e.type === 'annual' || e.type === 'installments';
+  const isClosed = e.status === 'closed';
   const status = derived === 'frozen'
     ? `<span class="badge" style="background:#e0e7ff; color:#3730a3">❄ ${esc(t('exp.status.frozen'))}</span>`
     : derived === 'done'
@@ -758,7 +1077,7 @@ function renderExpenseRow(e, isAdmin, groupCtx = null) {
           const contactLine = contact
             ? `<div class="muted" style="font-size:12px"><a href="#contacts?id=${esc(contact.id)}" class="muted" style="text-decoration:underline">${esc(contact.company || contact.name || '—')}${contact.phone ? ` · ${esc(contact.phone)}` : ''}</a></div>`
             : (e.contactId ? `<div class="muted" style="font-size:12px">${esc(t('exp.contact.deleted'))}</div>` : '');
-          const notesLine = e.notes ? `<div class="muted" style="font-size:12px">${esc(e.notes)}</div>` : '';
+          const notesLine = e.notes ? `<div class="muted" style="font-size:12px" title="${esc(e.notes)}">${esc(e.notes)}</div>` : '';
           return contactLine + notesLine;
         })()}
       </td>
@@ -780,8 +1099,10 @@ function renderExpenseRow(e, isAdmin, groupCtx = null) {
       </td>
       <td class="actions">
         <button class="btn btn--sm" data-act="ledger" data-id="${e.id}" title="${esc(t('exp.ledger.label'))}">${esc(t('exp.ledger.label'))}</button>
+        ${isAdmin && !groupCtx && e.subtype === 'variable_monthly' ? `<button class="btn btn--sm btn--primary" data-act="row-add-month" data-id="${e.id}" title="${esc(t('exp.group.addMonth'))}">${Icon.plus} ${esc(t('exp.group.addMonth'))}</button>` : ''}
         ${isAdmin && e.type === 'annual' ? `<button class="btn btn--sm" data-act="rates" data-id="${e.id}" title="${esc(t('exp.rates.label'))}">${esc(t('exp.rates.label'))}</button>` : ''}
         ${isAdmin && !expandable ? `<button class="btn btn--sm btn--icon" data-act="${isFrozen ? 'unfreeze-exp' : 'freeze-exp'}" data-id="${e.id}" title="${esc(isFrozen ? t('exp.row.unfreeze') : t('exp.row.freeze'))}">${isFrozen ? '▶' : '❄'}</button>` : ''}
+        ${isAdmin && isRecurring ? `<button class="btn btn--sm btn--icon" data-act="${isClosed ? 'reopen-exp' : 'close-exp'}" data-id="${e.id}" title="${esc(isClosed ? t('exp.row.reopen') : t('exp.row.close'))}">${isClosed ? '↻' : '⏹'}</button>` : ''}
         ${isAdmin ? `<button class="btn btn--sm btn--icon" data-act="edit-exp" data-id="${e.id}" title="${esc(t('common.edit'))}">${Icon.edit}</button>` : ''}
         ${isAdmin ? `<button class="btn btn--sm btn--icon" data-act="del-exp" data-id="${e.id}" title="${esc(t('common.delete'))}">${Icon.trash}</button>` : ''}
       </td>
@@ -843,6 +1164,11 @@ function renderExpenseGroupRows(g, isAdmin, expanded) {
     ? `<span class="badge badge--success">${Icon.check} ${esc(t('exp.status.done'))}</span>`
     : `<span class="badge badge--warning">${esc(t('exp.status.in_progress'))}</span>`;
   const chevron = `<button class="btn btn--sm btn--icon" data-act="exp-group-expand" data-key="${esc(g.key)}" aria-expanded="${expanded ? 'true' : 'false'}" title="${esc(t('exp.row.expand.show'))}" style="padding:2px 6px">${expanded ? '▴' : '▾'}</button>`;
+  // "Add month" only makes sense for a uniform group of single-date rows.
+  // A monthly/installments series already covers a continuous range, and a
+  // mixed group has no unambiguous parent type.
+  const uniformType = types.size === 1 ? (items[0].subtype || items[0].type) : null;
+  const canAddMonth = isAdmin && (uniformType === 'variable_monthly' || uniformType === 'oneoff');
   const header = `
     <tr class="exp-group-header" data-group-key="${esc(g.key)}" style="background:var(--c-surface-2)">
       <td>
@@ -858,7 +1184,10 @@ function renderExpenseGroupRows(g, isAdmin, expanded) {
       <td>${period}</td>
       <td>${status}</td>
       <td><span class="muted">${Icon.document} ${docCount}</span></td>
-      <td class="actions"></td>
+      <td class="actions">
+        <button class="btn btn--sm" data-act="group-ledger" data-key="${esc(g.key)}" title="${esc(t('exp.group.ledger'))}">${esc(t('exp.group.ledger'))}</button>
+        ${canAddMonth ? `<button class="btn btn--sm btn--primary" data-act="group-add-month" data-key="${esc(g.key)}" title="${esc(t('exp.group.addMonth'))}">${Icon.plus} ${esc(t('exp.group.addMonth'))}</button>` : ''}
+      </td>
     </tr>
   `;
   const ctx = { groupKey: g.key, hidden: !expanded };
@@ -933,7 +1262,7 @@ function renderExpensePaymentsBlock(e, isAdmin) {
               const docsCell = docs.length
                 ? `<div class="vstack" style="gap:2px; font-size:12px">${docs.map(d => `
                     <span class="hstack" style="gap:4px">
-                      <a href="${api.documentURL(d.id)}" target="_blank" rel="noopener" title="${esc(t('common.view'))}" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:140px">${Icon.document} ${esc(d.displayName || d.name)}</a>
+                      <a href="${api.documentURL(d.id)}" target="_blank" rel="noopener" title="${esc(d.displayName || d.name)}" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:140px">${Icon.document} ${esc(d.displayName || d.name)}</a>
                       <a href="${api.documentURL(d.id)}" download="${esc(d.displayName || d.name)}" title="${esc(t('common.download'))}" style="display:inline-flex">${Icon.download}</a>
                     </span>
                   `).join('')}</div>`
@@ -951,7 +1280,7 @@ function renderExpensePaymentsBlock(e, isAdmin) {
                 <td class="num text-success">${fmtCurrency(p.amount)}</td>
                 <td>${p.paidOn ? fmtDate(p.paidOn) : '—'}</td>
                 <td>${esc(paymentMethodLabel(p.method))}</td>
-                <td class="muted">${esc(p.notes || '—')}</td>
+                <td class="muted"${p.notes ? ` title="${esc(p.notes)}"` : ''}>${esc(p.notes || '—')}</td>
                 <td>${docsCell}</td>
                 ${isAdmin ? `
                   <td class="actions">
@@ -1224,7 +1553,7 @@ export function openExpenseDialog(exp = null, { onSaved } = {}) {
         ${docs.map(d => `
           <div class="hstack" style="border:1px solid var(--c-border); padding:6px 10px; border-radius:8px; font-size:13px; gap:6px">
             <span>${Icon.document}</span>
-            <span style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(d.displayName || d.name)}</span>
+            <span title="${esc(d.displayName || d.name)}" style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(d.displayName || d.name)}</span>
             <span class="muted" style="font-size:12px">${formatBytes(d.size)}</span>
             <a class="btn btn--sm" href="${api.documentURL(d.id)}" target="_blank" rel="noopener" title="${esc(t('common.view'))}">${esc(t('common.view'))}</a>
             <a class="btn btn--sm btn--icon" href="${api.documentURL(d.id)}" download="${esc(d.displayName || d.name)}" title="${esc(t('common.download'))}">${Icon.download}</a>

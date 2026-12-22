@@ -79,8 +79,21 @@ export const onRequestPut = async ({ request, env }) => {
   const method = pickStr(body.method, 30);
   const notes = pickStr(body.notes, 500);
   if (amount == null) return error('סכום חסר', 400);
-  await env.DB.prepare('UPDATE expense_payments SET amount = ?, paid_on = ?, method = ?, notes = ? WHERE id = ?')
-    .bind(amount, paidOn, method || null, notes || null, id).run();
+
+  // The billed period is editable too. Callers that don't send year/month
+  // (older clients, partial edits) leave the stored period untouched.
+  const year = pickInt(body.year);
+  const month = pickInt(body.month);
+  if (body.month != null && !month) return error('חודש לא תקף', 400);
+  if (month && (month < 1 || month > 12)) return error('חודש לא תקף', 400);
+  if (body.year != null && !year) return error('שנה לא תקפה', 400);
+
+  const sets = ['amount = ?', 'paid_on = ?', 'method = ?', 'notes = ?'];
+  const binds = [amount, paidOn, method || null, notes || null];
+  if (year) { sets.push('year = ?'); binds.push(year); }
+  if (month) { sets.push('month = ?'); binds.push(month); }
+  await env.DB.prepare(`UPDATE expense_payments SET ${sets.join(', ')} WHERE id = ?`)
+    .bind(...binds, id).run();
   // The frozen flag is also accepted on full edits — keep the toggle in
   // sync if the admin opens the payment dialog and changes both.
   if (Object.prototype.hasOwnProperty.call(body, 'frozen')) {

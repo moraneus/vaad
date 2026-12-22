@@ -5,6 +5,7 @@ import {
   updateSettingsBasic,
   addApartmentCountEntry, removeApartmentCountEntry, updateApartmentCountEntry,
   addMonthlyFeeEntry, removeMonthlyFeeEntry, updateMonthlyFeeEntry,
+  addSqmRateEntry, removeSqmRateEntry, updateSqmRateEntry,
   changeAdminPassword, changeTenantPassword, adminResetApartmentPassword, adminResetOwnerPassword,
   grantApartmentAdmin, revokeApartmentAdmin, grantOwnerAdmin, revokeOwnerAdmin,
   loadAuditLog, getAuditLog, clearAuditLog,
@@ -81,6 +82,7 @@ function drawSettings() {
   const s = getSettings();
   const ach = sortHistory(s.apartmentCountHistory || []);
   const fh = sortHistory(s.monthlyFeeHistory || []);
+  const sqmH = sortHistory(s.sqmRateHistory || []);
   const apts = [...getApartments()].sort((a, b) => String(a.number).localeCompare(String(b.number), undefined, { numeric: true }));
   // Owner-side password management — list every first-class owner sorted
   // by their lowest apartment number (matches the Owners tab default sort).
@@ -210,6 +212,31 @@ function drawSettings() {
           </table>
         </div>
         ${isAdmin ? `<button class="btn btn--sm" id="add-fee">${Icon.plus} ${esc(t('settings.fee.add'))}</button>` : ''}
+      </div>
+
+      <div class="card" style="margin-bottom:14px">
+        <div class="hstack" style="margin-bottom:12px">
+          <h3 style="margin:0; font-size:15px">${esc(t('settings.sqmRate'))}</h3>
+          <span class="muted" style="font-size:12px">${esc(t('settings.sqmRate.hint'))}</span>
+        </div>
+        <div class="table-wrap" style="margin-bottom:12px">
+          <table class="table">
+            <thead><tr><th>${esc(t('settings.aptCount.col.from'))}</th><th class="num">${esc(t('settings.sqmRate.col.amount'))}</th>${isAdmin ? `<th class="actions"></th>` : ''}</tr></thead>
+            <tbody>
+              ${sqmH.length ? sqmH.map(e => `
+                <tr>
+                  <td>${fmtDate(e.effectiveFrom)}</td>
+                  <td class="num">${fmtCurrency(e.amount)}</td>
+                  ${isAdmin ? `<td class="actions">
+                    <button class="btn btn--sm btn--icon" data-act="ed-sqm" data-id="${e.id}">${Icon.edit}</button>
+                    <button class="btn btn--sm btn--icon" data-act="rm-sqm" data-id="${e.id}">${Icon.trash}</button>
+                  </td>` : ''}
+                </tr>
+              `).join('') : `<tr><td colspan="${isAdmin ? 3 : 2}" class="muted">${esc(t('settings.sqmRate.empty'))}</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+        ${isAdmin ? `<button class="btn btn--sm" id="add-sqm">${Icon.plus} ${esc(t('settings.sqmRate.add'))}</button>` : ''}
       </div>
 
       ${sectionHeader(t('settings.section.security'))}
@@ -541,6 +568,18 @@ function drawSettings() {
       catch (err) { toast(err.message || t('settings.atLeastOne'), 'warning'); }
     }));
 
+    document.getElementById('add-sqm')?.addEventListener('click', () => openSqmRateDialog());
+    document.querySelectorAll('[data-act="ed-sqm"]').forEach(b => b.addEventListener('click', () => {
+      const e = (getSettings().sqmRateHistory || []).find(x => x.id === b.dataset.id);
+      if (e) openSqmRateDialog({ id: e.id, from: e.effectiveFrom, amount: e.amount });
+    }));
+    document.querySelectorAll('[data-act="rm-sqm"]').forEach(b => b.addEventListener('click', async () => {
+      const ok = await confirmDialog({ title: t('common.delete'), message: t('common.deletePrompt'), danger: true, confirmText: t('common.delete') });
+      if (!ok) return;
+      try { await removeSqmRateEntry(b.dataset.id); toast(t('contacts.deleted'), 'success'); drawSettings(); }
+      catch (err) { toast(err.message || '', 'warning'); }
+    }));
+
     document.getElementById('ch-pwd-admin')?.addEventListener('click', () => changeAdminPasswordDialog());
     document.getElementById('ch-pwd-tenant')?.addEventListener('click', () => changeTenantPasswordDialog());
     document.getElementById('id-verify')?.addEventListener('click', () => startIdentityFlow('register'));
@@ -841,6 +880,35 @@ function openFeeDialog(entry = null) {
     try {
       if (entry) await updateMonthlyFeeEntry(entry.id, { from: d.from, amount: Number(d.amount) });
       else await addMonthlyFeeEntry({ from: d.from, amount: Number(d.amount) });
+      m.close(); toast(t('settings.saveDone'), 'success'); drawSettings();
+    } catch (err) { toast(err.message || t('common.error'), 'danger'); }
+  });
+}
+
+function openSqmRateDialog(entry = null) {
+  const m = openModal({
+    title: entry ? t('common.edit') : t('settings.sqmRate.add'),
+    body: `
+      <form id="sqm-form" class="form-grid">
+        <div class="field field--required">
+          <label class="field__label">${esc(t('settings.aptCount.col.from'))}</label>
+          <input class="input" name="from" type="date" value="${esc(entry?.from || todayISO())}" required />
+        </div>
+        <div class="field field--required">
+          <label class="field__label">${esc(t('settings.sqmRate.field.amount'))}</label>
+          <input class="input" name="amount" type="number" step="0.01" min="0" value="${entry?.amount ?? 5}" required />
+        </div>
+      </form>
+    `,
+    footer: `<button class="btn" data-act="cancel">${esc(t('common.cancel'))}</button><button class="btn btn--primary" data-act="ok">${esc(t('common.save'))}</button>`,
+  });
+  m.footerEl.querySelector('[data-act="cancel"]').addEventListener('click', () => m.close());
+  m.footerEl.querySelector('[data-act="ok"]').addEventListener('click', async () => {
+    const d = Object.fromEntries(new FormData(m.bodyEl.querySelector('#sqm-form')).entries());
+    if (!d.from || d.amount === '') { toast(t('settings.fillAll'), 'warning'); return; }
+    try {
+      if (entry) await updateSqmRateEntry(entry.id, { from: d.from, amount: Number(d.amount) });
+      else await addSqmRateEntry({ from: d.from, amount: Number(d.amount) });
       m.close(); toast(t('settings.saveDone'), 'success'); drawSettings();
     } catch (err) { toast(err.message || t('common.error'), 'danger'); }
   });

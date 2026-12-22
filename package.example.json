@@ -6,6 +6,7 @@
   "type": "module",
   "//": "TEMPLATE — copy to package.json and replace YOUR_D1_NAME and YOUR_PAGES_PROJECT with your real Cloudflare values. The committed package.json is gitignored locally; this template is the version pushed to git.",
   "scripts": {
+    "test": "node --test test/*.test.js",
     "dev": "wrangler pages dev ./public --d1=DB=YOUR_D1_NAME --persist-to=.wrangler/state",
     "db:create": "wrangler d1 create YOUR_D1_NAME",
     "db:init": "wrangler d1 execute YOUR_D1_NAME --file=./schema.sql --remote",

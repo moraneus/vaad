@@ -22,19 +22,62 @@ const SAFE_FIELDS = `a.id, a.number, a.owner, a.phone, a.notes, a.active_from AS
   l.owner_id AS ownerId,
   COALESCE(o.name,  occ.owner_name)  AS ownerName,
   COALESCE(o.phone, occ.owner_phone) AS ownerPhone,
-  COALESCE(o.email, occ.owner_email) AS ownerEmail`;
+  COALESCE(o.email, occ.owner_email) AS ownerEmail,
+  COALESCE(asset.asset_type, 'apartment') AS assetType,
+  asset.asset_type_other AS assetTypeOther`;
 
 const FROM_CLAUSE = `FROM apartments a
   LEFT JOIN apartment_admins aa ON aa.apartment_id = a.id
   LEFT JOIN apartment_email ae ON ae.apartment_id = a.id
   LEFT JOIN apartment_occupancy occ ON occ.apartment_id = a.id
   LEFT JOIN apartment_owner_link l ON l.apartment_id = a.id
-  LEFT JOIN owners o ON o.id = l.owner_id`;
+  LEFT JOIN owners o ON o.id = l.owner_id
+  LEFT JOIN apartment_asset asset ON asset.apartment_id = a.id`;
 
 // Validate occupant_type input. Returns one of 'owner' | 'renter'.
 function pickOccupant(v) {
   const s = String(v || '').trim();
   return s === 'renter' ? 'renter' : 'owner';
+}
+
+// Validate asset_type input. Returns one of the four allowed labels.
+const ASSET_TYPES = ['apartment', 'office', 'store', 'other'];
+function pickAssetType(v) {
+  const s = String(v || '').trim();
+  return ASSET_TYPES.includes(s) ? s : 'apartment';
+}
+
+// Validate the asset identifier against its type. Apartment-type assets keep
+// the legacy digits-only positive-integer rule (numeric sort, bulk ops, and
+// the login dropdown all assume it). Non-apartment assets (office/store/other)
+// may use alphanumeric identifiers like "A1" or "Shop-3". Returns an error
+// message string, or null when valid.
+function validateAssetNumber(number, assetType) {
+  if (assetType === 'apartment') {
+    if (!/^[0-9]+$/.test(number) || Number(number) < 1) {
+      return 'מספר דירה חייב להיות מספר חיובי שלם';
+    }
+    return null;
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9\- ]*$/.test(number)) {
+    return 'מזהה הנכס יכול להכיל אותיות, ספרות, מקף ורווח בלבד';
+  }
+  return null;
+}
+
+// Upsert the asset-type label (singleton per apartment). Free text is kept only
+// for the 'other' type; switching away from 'other' clears it.
+async function saveAsset(db, apartmentId, body) {
+  const assetType = pickAssetType(body.assetType);
+  const other = assetType === 'other' ? (pickStr(body.assetTypeOther, 60) || null) : null;
+  await db.prepare(
+    `INSERT INTO apartment_asset (apartment_id, asset_type, asset_type_other, updated_at)
+     VALUES (?, ?, ?, datetime('now'))
+     ON CONFLICT(apartment_id) DO UPDATE SET
+       asset_type = excluded.asset_type,
+       asset_type_other = excluded.asset_type_other,
+       updated_at = excluded.updated_at`
+  ).bind(apartmentId, assetType, other).run();
 }
 
 // Upsert occupancy row. occupant_type only — owner_name/phone/email are
@@ -98,12 +141,11 @@ export const onRequestPost = async ({ request, env }) => {
   let body; try { body = await readJSON(request); } catch { return error('בקשה לא תקינה'); }
   const number = pickStr(body.number, 20).trim();
   if (!number) return error('יש להזין מספר דירה', 400);
-  // Apartment number must be a positive integer — bulk operations, numeric
-  // sorting, and the login dropdown all assume it. Enforce at the boundary so
-  // a misbehaving client can't slip non-digit values into the column.
-  if (!/^[0-9]+$/.test(number) || Number(number) < 1) {
-    return error('מספר דירה חייב להיות מספר חיובי שלם', 400);
-  }
+  // Identifier format depends on asset type: digits-only for apartments,
+  // alphanumeric for offices/stores/other. See validateAssetNumber.
+  const assetType = pickAssetType(body.assetType);
+  const numErr = validateAssetNumber(number, assetType);
+  if (numErr) return error(numErr, 400);
   const owner = pickStr(body.owner, 200);
   const phone = pickStr(body.phone, 30);
   const notes = pickStr(body.notes, 1000);
@@ -138,6 +180,7 @@ export const onRequestPost = async ({ request, env }) => {
     throw e;
   }
   await saveOccupancy(env.DB, id, body);
+  await saveAsset(env.DB, id, body);
   try { await saveOwnerLink(env.DB, id, body); }
   catch (e) { return error(String(e.message || e), 400); }
   // Stash plaintext (encrypted) for admin re-display. Only meaningful when a
@@ -157,12 +200,11 @@ export const onRequestPut = async ({ request, env }) => {
   let body; try { body = await readJSON(request); } catch { return error('בקשה לא תקינה'); }
   const number = pickStr(body.number, 20).trim();
   if (!number) return error('יש להזין מספר דירה', 400);
-  // Apartment number must be a positive integer — bulk operations, numeric
-  // sorting, and the login dropdown all assume it. Enforce at the boundary so
-  // a misbehaving client can't slip non-digit values into the column.
-  if (!/^[0-9]+$/.test(number) || Number(number) < 1) {
-    return error('מספר דירה חייב להיות מספר חיובי שלם', 400);
-  }
+  // Identifier format depends on asset type: digits-only for apartments,
+  // alphanumeric for offices/stores/other. See validateAssetNumber.
+  const assetType = pickAssetType(body.assetType);
+  const numErr = validateAssetNumber(number, assetType);
+  if (numErr) return error(numErr, 400);
   const owner = pickStr(body.owner, 200);
   const phone = pickStr(body.phone, 30);
   const notes = pickStr(body.notes, 1000);
@@ -175,6 +217,7 @@ export const onRequestPut = async ({ request, env }) => {
     throw e;
   }
   await saveOccupancy(env.DB, id, body);
+  await saveAsset(env.DB, id, body);
   // Owner link is only re-saved if the caller passes ownerId (or owner-fields
   // for inline create). Existing link is preserved when the body omits them.
   if (body.ownerId || body.ownerName || body.ownerPhone || body.ownerEmail) {

@@ -231,6 +231,7 @@ function openCumulativeBreakdown(year, month) {
     ${renderSection(t('dash.cumulative.section.monthly'),       b.sections.monthlyFees)}
     ${renderSection(t('dash.cumulative.section.adjustments'),   b.sections.adjustmentPayments)}
     ${renderSection(t('dash.cumulative.section.infrastructure'), b.sections.infrastructurePayments)}
+    ${renderSection(t('income.other.title'),                    b.sections.otherIncome)}
     ${renderSection(t('dash.cumulative.section.expenses'),      b.sections.expensePayments, true)}
 
     ${b.sections.frozenExpensePayments.length ? `

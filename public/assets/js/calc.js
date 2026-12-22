@@ -8,17 +8,24 @@
 //   Expected expenses = computed from expense definitions + their date ranges
 //   Actual expenses   = sum of recorded expense_payments in that month
 
-import { getApartments, getPayments, getExpenses, getExpensePayments, getSettings, getAdjustments, getAdjustmentPayments, getFeeOverrides, getInfrastructureExpenses, getInfrastructureDemands, getInfrastructurePayments, getReminders } from './store.js';
+import { getApartments, getPayments, getExpenses, getExpensePayments, getSettings, getAdjustments, getAdjustmentPayments, getFeeOverrides, getApartmentFeeHistory, getInfrastructureExpenses, getInfrastructureDemands, getInfrastructurePayments, getReminders, getOtherIncome } from './store.js';
 import { isMonthInRange, valueAtMonth, monthKey, todayISO } from './utils.js';
+import { resolveApartmentFee } from './fee-resolver.js';
+import { aggregateExpenseMonth, lifecycleStatus, closedWithoutEnd } from './expense-series.js';
+import { sumOtherIncomeForMonth, sumOtherIncomeForYear } from './other-income.js';
 
 // Resolve the expected fee for a single (apartment, year, month) cell.
-// Per-cell overrides win over the global monthly_fee_history.
+// Precedence: per-cell override > per-apartment versioned pricing
+// (fixed / area×rate) > global monthly_fee_history. See fee-resolver.js.
 export function feeForApartmentMonth(apartmentId, year, month) {
-  const override = getFeeOverrides().find(o =>
-    o.apartmentId === apartmentId && o.year === year && o.month === month);
-  if (override) return Number(override.amount) || 0;
-  const fee = valueAtMonth(getSettings().monthlyFeeHistory, year, month);
-  return fee ? Number(fee.amount) || 0 : 0;
+  const s = getSettings();
+  return resolveApartmentFee({
+    apartmentId, year, month,
+    overrides: getFeeOverrides(),
+    apartmentFeeHistory: getApartmentFeeHistory(),
+    monthlyFeeHistory: s.monthlyFeeHistory || [],
+    sqmRateHistory: s.sqmRateHistory || [],
+  });
 }
 
 // ---- Management start date (opening_balance_date) helpers ----
@@ -130,7 +137,22 @@ export function actualIncomeForMonth(year, month) {
   const fromInfrastructure = getInfrastructurePayments()
     .filter(p => inMonth(p.paidOn))
     .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
-  return fromMonthly + fromAdjustments + fromInfrastructure;
+  // Building-level income (זיכוי, roof rent, …) belongs in the building's real
+  // cash position, so it is included here — this feeds monthSummary, the
+  // dashboard and cumulativeBalance. It is deliberately NOT part of the
+  // הכנסות collection-rate statistic, which views/income.js computes from its
+  // own per-month figures so that "% גבייה" keeps meaning "how much of what
+  // residents owe has arrived".
+  return fromMonthly + fromAdjustments + fromInfrastructure + otherIncomeForMonth(year, month);
+}
+
+// Building-level income received in a month / a year. Thin wrappers over the
+// pure module so the rules stay unit-testable without a store.
+export function otherIncomeForMonth(year, month) {
+  return sumOtherIncomeForMonth(getOtherIncome(), year, month);
+}
+export function otherIncomeForYear(year) {
+  return sumOtherIncomeForYear(getOtherIncome(), year);
 }
 
 // Per-apartment status for a given month.
@@ -173,6 +195,9 @@ export function apartmentMonthStatus(apartmentId, year, month) {
 
 // ---- Expenses ----
 
+// NOTE: expense-series.js expresses these same expected-amount rules for the
+// ledger. If you change one, change the other. They were left separate to
+// keep the reports out of the name-group series change (2026-08-07).
 // Effective annual amount at a given month considering rateHistory
 function annualRateAt(expense, year, month) {
   if (!expense.rateHistory || !expense.rateHistory.length) return Number(expense.amount) || 0;
@@ -193,7 +218,10 @@ function annualRateAt(expense, year, month) {
 export function expectedExpensesForMonth(year, month) {
   const result = [];
   for (const e of getExpenses()) {
-    if (e.status === 'closed') continue;
+    // Closed with an end date → the range checks below stop demands from the
+    // month after it while keeping history intact. Closed without one has no
+    // such boundary, so it contributes nowhere. See closedWithoutEnd.
+    if (closedWithoutEnd(e)) continue;
     // Frozen expenses don't contribute to expected totals regardless of
     // type — the admin froze them precisely to keep them out of the
     // forecast until the actual payment lands.
@@ -230,7 +258,9 @@ export function expectedExpensesForMonth(year, month) {
 export function accountingExpensesForMonth(year, month) {
   const result = [];
   for (const e of getExpenses()) {
-    if (e.status === 'closed') continue;
+    // Closed → honour the end date so past months keep their figures
+    // (same reasoning as expectedExpensesForMonth).
+    if (closedWithoutEnd(e)) continue;
     // Frozen → skip everywhere (same reasoning as expectedExpensesForMonth).
     if (e.status === 'paused') continue;
     if (e.type === 'monthly' || e.type === 'installments') {
@@ -271,46 +301,22 @@ export function actualExpensesForMonth(year, month) {
     }));
 }
 
-// Per-expense status for a given month: { expected, actual, status, payments, expenseEntry }
+// Status of ONE expense in one month. Thin wrapper over the pure aggregator
+// in expense-series.js — the rules live there so they can be unit-tested
+// without a store. Shape is unchanged; every existing caller is unaffected.
 export function expenseStatusForMonth(expenseId, year, month) {
   const e = getExpenses().find(x => x.id === expenseId);
+  // Deliberately keeps the historical not-found shape, including status
+  // 'unpaid' rather than 'none'. Changing it would ripple into the reports.
   if (!e) return { expected: 0, actual: 0, status: 'unpaid', payments: [] };
+  return aggregateExpenseMonth([e], getExpensePayments(), year, month);
+}
 
-  // Compute expected for this expense in this month. Frozen expenses
-  // contribute 0 expected regardless of type, so a frozen-too-early
-  // recurring row doesn't make the monthly ledger look unpaid.
-  let expected = 0;
-  if (e.status !== 'closed' && e.status !== 'paused') {
-    if (e.type === 'monthly' || e.type === 'installments') {
-      if (isMonthInRange(year, month, e.startDate, e.endDate)) {
-        expected = e.rateHistory && e.rateHistory.length ? annualRateAt(e, year, month) : (Number(e.amount) || 0);
-      }
-    } else if (e.type === 'annual') {
-      if (e.billDate) {
-        const bd = new Date(e.billDate);
-        if ((bd.getMonth() + 1) === month && isMonthInRange(year, month, e.startDate, e.endDate)) {
-          expected = annualRateAt(e, year, month);
-        }
-      }
-    } else if (e.type === 'oneoff') {
-      if (e.oneOffDate) {
-        const od = new Date(e.oneOffDate);
-        if (od.getFullYear() === year && (od.getMonth() + 1) === month) {
-          expected = Number(e.amount) || 0;
-        }
-      }
-    }
-  }
-
-  // Frozen payments are returned in the list (so the UI can still render
-  // them muted) but excluded from the totals so the month's status
-  // doesn't accidentally flip to "paid" via a row the admin has shelved.
-  const payments = getExpensePayments().filter(p => p.expenseId === expenseId && p.year === year && p.month === month);
-  const actual = payments.filter(p => !p.frozen).reduce((s, p) => s + (Number(p.amount) || 0), 0);
-  const status = actual === 0 ? (expected > 0 ? 'unpaid' : 'none')
-                : actual >= expected ? 'paid'
-                : 'partial';
-  return { expected, actual, diff: actual - expected, status, payments };
+// Status of a whole name-group (see groupExpensesByName in views/expenses.js)
+// in one month. Members are passed in rather than looked up, because the
+// caller owns the grouping rule.
+export function expenseGroupStatusForMonth(expenses, year, month) {
+  return aggregateExpenseMonth(expenses || [], getExpensePayments(), year, month);
 }
 
 // Sum helpers
@@ -454,6 +460,12 @@ export function cumulativeBalance(year, month) {
   for (const p of getInfrastructurePayments()) {
     if (inRange(p.paidOn)) bal += Number(p.amount) || 0;
   }
+  // Building-level income (זיכוי, roof rent, …). Real cash hitting the bank,
+  // so it belongs in the running balance exactly like the sources above —
+  // it is only excluded from the apartment collection-rate statistic.
+  for (const r of getOtherIncome()) {
+    if (inRange(r.receivedOn)) bal += Number(r.amount) || 0;
+  }
 
   // OUTFLOWS — money leaving the building bank via recorded expense_payments.
   // Frozen rows are excluded (admin shelved them as recorded-in-error).
@@ -487,9 +499,21 @@ export function cumulativeBalanceBreakdown(year, month) {
     monthlyFees: [],
     adjustmentPayments: [],
     infrastructurePayments: [],
+    otherIncome: [],
     expensePayments: [],
     frozenExpensePayments: [],
   };
+
+  for (const r of getOtherIncome()) {
+    if (!inRange(r.receivedOn)) continue;
+    sections.otherIncome.push({
+      id: r.id,
+      date: r.receivedOn,
+      amount: Number(r.amount) || 0,
+      label: r.payer || r.category || '—',
+      sublabel: r.payer && r.category ? r.category : '',
+    });
+  }
 
   for (const p of getPayments()) {
     const d = cashDate(p);
@@ -545,7 +569,8 @@ export function cumulativeBalanceBreakdown(year, month) {
   const incomeMonthly = sum(sections.monthlyFees);
   const incomeAdjustments = sum(sections.adjustmentPayments);
   const incomeInfrastructure = sum(sections.infrastructurePayments);
-  const totalIncome = incomeMonthly + incomeAdjustments + incomeInfrastructure;
+  const incomeOther = sum(sections.otherIncome);
+  const totalIncome = incomeMonthly + incomeAdjustments + incomeInfrastructure + incomeOther;
   const totalExpenses = sum(sections.expensePayments);
   // Frozen are tracked separately for visibility — they DON'T affect balance.
   const totalFrozen = sum(sections.frozenExpensePayments);
@@ -559,6 +584,7 @@ export function cumulativeBalanceBreakdown(year, month) {
       incomeMonthly,
       incomeAdjustments,
       incomeInfrastructure,
+      incomeOther,
       totalIncome,
       totalExpenses,
       totalFrozen,
@@ -575,10 +601,10 @@ export function cumulativeBalanceBreakdown(year, month) {
 export function expenseDerivedStatus(expense) {
   const e = expense;
   if (!e) return 'done';
-  // A frozen expense is one the admin has paused — it stops contributing
-  // to expected/accounting totals until they unfreeze it. Surface that as
-  // a distinct status so the badge can render differently from "done".
-  if (e.status === 'paused') return 'frozen';
+  // 'closed' (ended for good) and 'paused' (frozen) settle the badge on
+  // their own — see lifecycleStatus in expense-series.js.
+  const lifecycle = lifecycleStatus(e);
+  if (lifecycle) return lifecycle;
   const today = new Date();
   const todayY = today.getFullYear();
   const todayM = today.getMonth() + 1;
