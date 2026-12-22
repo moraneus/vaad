@@ -227,6 +227,14 @@ These were mine, not the user's; flagged so they can be overridden on reading:
 - Attaching photos/documents to an item. The document system already supports
   `{ type, id }` owners, so this is additive and small; left out of v1 to keep
   the first cut lean.
-- Linking an item to the expense it generated.
+- Linking an item to the expense it generated. **Requested by the user on
+  2026-12-22, with specifics:** when creating a diary entry, the admin picks an
+  expense to link, and the entry then *inherits* from it — the expense's
+  attached document(s) and its payment date — rather than the admin re-entering
+  or re-uploading them. Open questions for that piece: whether the inherited
+  values are a live reference (entry re-reads the expense) or a snapshot taken
+  at link time; which payment the date comes from when a monthly expense has
+  many; and whether an inherited document becomes resident-visible when the
+  item is published.
 - Year tabs (B3) land as a separate piece of work and will replace this
   view's year filter with the shared control.

@@ -729,6 +729,7 @@ CREATE TABLE IF NOT EXISTS identity_oauth_state (
   state TEXT PRIMARY KEY,
   purpose TEXT NOT NULL CHECK (purpose IN ('register', 'replace', 'reset', 'login')),
   scope TEXT NOT NULL DEFAULT 'master',
+  nonce TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_identity_state_created ON identity_oauth_state(created_at);

@@ -10,9 +10,9 @@
 //                                              token, redirect to /?reset=<token>&apt=<id>
 
 import { uid, clientIP, userAgent } from '../../lib/util.js';
-import { loadSession, createSession, setCookie } from '../../lib/session.js';
+import { loadSession, createSession, setCookie, readNamedCookie } from '../../lib/session.js';
 import { exchangeAndFetchEmail } from '../../lib/identity-oauth.js';
-import { randomToken } from '../../lib/crypto.js';
+import { randomToken, safeEqual } from '../../lib/crypto.js';
 import { logAudit } from '../../lib/audit.js';
 
 const RESET_TTL_MIN = 30;
@@ -51,12 +51,21 @@ function parseScope(scope) {
 }
 
 export const onRequestGet = async (ctx) => {
+  // The nonce cookie is single-use: once the gate in handleCallback has passed
+  // (the state row is already consumed), expire it on whatever response follows.
+  const gate = { passed: false };
+  const res = await respond(ctx, gate);
+  if (gate.passed) setCookie(res, ctx.env, '', 0, ctx.request, 'vaad_oauth_nonce');
+  return res;
+};
+
+const respond = async (ctx, gate) => {
   // Top-level catch — any unhandled error (DB schema mismatch, OAuth
   // exception, network blip, etc.) surfaces as the styled HTML error page
   // instead of the framework's raw JSON. The audit log captures the actual
   // error for debugging; the UI shows a friendly 5xx page.
   try {
-    return await handleCallback(ctx);
+    return await handleCallback(ctx, gate);
   } catch (e) {
     try {
       await ctx.env.DB.prepare(
@@ -72,7 +81,7 @@ export const onRequestGet = async (ctx) => {
   }
 };
 
-async function handleCallback({ request, env }) {
+async function handleCallback({ request, env }, gate) {
   const db = env.DB;
   const url = new URL(request.url);
   const code = url.searchParams.get('code');
@@ -83,12 +92,22 @@ async function handleCallback({ request, env }) {
   if (!code || !state) return html(400, 'חסרים פרמטרים. נסה שוב מהגדרות.');
 
   // Validate + consume state
-  const stateRow = await db.prepare('SELECT purpose, scope, created_at FROM identity_oauth_state WHERE state = ?').bind(state).first();
+  const stateRow = await db.prepare('SELECT purpose, scope, nonce, created_at FROM identity_oauth_state WHERE state = ?').bind(state).first();
   if (!stateRow) return html(400, 'הקישור פג תוקף או אינו תקף. התחל את התהליך מחדש מההגדרות.');
   await db.prepare('DELETE FROM identity_oauth_state WHERE state = ?').bind(state).run();
 
   const ageMin = (Date.now() - new Date(stateRow.created_at + 'Z').getTime()) / 60000;
   if (ageMin > STATE_TTL_MIN) return html(400, 'הבקשה פגה. נסה שוב.');
+
+  // Bind the callback to the browser that started the flow. Runs before the
+  // token exchange so a forged callback never reaches Google. A missing stored
+  // nonce refuses (never undefined === undefined).
+  const cookieNonce = readNamedCookie(request, 'vaad_oauth_nonce');
+  if (!stateRow.nonce || !cookieNonce || !safeEqual(cookieNonce, stateRow.nonce)) {
+    await logAudit(db, request, { event: 'identity_oauth_nonce_mismatch', role: 'tenant', userLabel: 'oauth', success: false, meta: { purpose: stateRow.purpose } });
+    return html(400, 'הקישור פג תוקף או אינו תקף. התחל את התהליך מחדש מההגדרות.');
+  }
+  gate.passed = true;
 
   const purpose = stateRow.purpose;
   const { kind, apartmentId, userKind, ownerId } = parseScope(stateRow.scope);
@@ -169,28 +188,23 @@ async function handleCallback({ request, env }) {
   }
 
   if (purpose === 'login') {
-    // OAuth-as-login: lookup the verified email in our user records and
-    // create the right session. The lookup order accepts both the primary
-    // login email AND the recovery email — admin doesn't need to enter the
-    // same address in two places.
+    // OAuth-as-login: look up the Google-verified email in our user records
+    // and create the right session. Only addresses that Google has confirmed
+    // the holder owns may authenticate, so only the *_recovery tables (which
+    // carry verified_at) are consulted. apartment_email (a report opt-in) and
+    // owners.login_email (admin-typed) are never verified and are NOT
+    // credentials.
     //
-    //   1. owners.login_email           → first-class owner
-    //   2. owner_recovery.email         → first-class owner (recovery)
-    //   3. apartment_email.email        → apartment renter (opt-in email)
-    //   4. apartment_recovery.email     → apartment renter (recovery)
-    //   5. admin_recovery.email         → master admin (BLOCKED if 2FA enabled —
+    //   1. owner_recovery.email         → first-class owner
+    //   2. apartment_recovery.email     → apartment renter
+    //   3. admin_recovery.email         → master admin (BLOCKED if 2FA enabled —
     //                                      OAuth alone bypasses the second factor)
-    let owner = await db.prepare(
-      'SELECT id, name FROM owners WHERE LOWER(login_email) = ?'
+    const owner = await db.prepare(
+      `SELECT o.id, o.name
+         FROM owners o
+         JOIN owner_recovery orec ON orec.owner_id = o.id
+        WHERE LOWER(orec.email) = ?`
     ).bind(email).first();
-    if (!owner) {
-      owner = await db.prepare(
-        `SELECT o.id, o.name
-           FROM owners o
-           JOIN owner_recovery orec ON orec.owner_id = o.id
-          WHERE LOWER(orec.email) = ?`
-      ).bind(email).first();
-    }
     if (owner) {
       const ownerAdmin = await db.prepare(
         `SELECT 1 AS isAdmin
@@ -213,24 +227,14 @@ async function handleCallback({ request, env }) {
       return res;
     }
 
-    // Renter — match against apartment_email (the opt-in table; the
-    // apartments table itself has no email column) OR apartment_recovery.email.
-    let apt = await db.prepare(
+    // Renter — match against the verified apartment_recovery.email only.
+    const apt = await db.prepare(
       `SELECT a.id, a.number
          FROM apartments a
-         JOIN apartment_email ae ON ae.apartment_id = a.id
-        WHERE LOWER(ae.email) = ?
+         JOIN apartment_recovery ar ON ar.apartment_id = a.id
+        WHERE LOWER(ar.email) = ?
         LIMIT 1`
     ).bind(email).first();
-    if (!apt) {
-      apt = await db.prepare(
-        `SELECT a.id, a.number
-           FROM apartments a
-           JOIN apartment_recovery ar ON ar.apartment_id = a.id
-          WHERE LOWER(ar.email) = ?
-          LIMIT 1`
-      ).bind(email).first();
-    }
     if (apt) {
       const adminRow = await db.prepare('SELECT 1 AS isAdmin FROM apartment_admins WHERE apartment_id = ?').bind(apt.id).first();
       const isAdminApt = !!adminRow?.isAdmin;

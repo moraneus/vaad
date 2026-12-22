@@ -30,7 +30,7 @@ A taste of what's inside (full list in [docs/features.md](./docs/features.md)):
 
 ## Screenshots
 
-Captured from the public demo at **[demo-vaad-bayit.pages.dev](https://demo-vaad-bayit.pages.dev/)** — fake data, runs against a separate D1 database. Sign in as **Admin** (password `1qaz@WSX`) for the full management view, or as **Apartment 1 → owner** (password `1qaz@WSX3e`) for the resident view. The app ships with a one-click EN ⇄ HE switch; Hebrew RTL screenshots live in [docs/screenshots/he](./docs/screenshots/he/).
+Captured from the public demo at **[demo-vaad-bayit.pages.dev](https://demo-vaad-bayit.pages.dev/)** — fake data, runs against a separate D1 database. Sign in as **Admin** (password `1qaz@WSX` on the hosted demo; on your own seeded demo it is `1234`, see [demo/README.md](./demo/README.md#demo-logins)) for the full management view, or as an **owner** such as Dana Cohen of apartment 1 (password `demo-vaad`, shared by all seeded owners and the renters of apartments 3, 6 and 8; see [demo/README.md](./demo/README.md#demo-logins)) for the resident view. The app ships with a one-click EN ⇄ HE switch; Hebrew RTL screenshots live in [docs/screenshots/he](./docs/screenshots/he/).
 
 ### Admin view
 

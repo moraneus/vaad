@@ -21,8 +21,8 @@ export async function renderLogin(onSuccess) {
     return renderResetForm(root, resetToken, resetApt, resetRole, onSuccess);
   }
 
-  // Owners are surfaced via the apartment row's `ownerId` + `hasOwnerAccountPwd`
-  // flags — there's no separate "owner" tab anymore, so we don't need the
+  // Owners are surfaced via the apartment row's `ownerId`
+  // field — there's no separate "owner" tab anymore, so we don't need the
   // `/api/owners-public` list here.
   let apts = [];
   try {
@@ -121,7 +121,7 @@ export async function renderLogin(onSuccess) {
           <label class="field__label">${esc(t('login.selectApt'))}</label>
           <select class="select" id="apt-select" required>
             <option value="">${esc(t('login.chooseApt'))}</option>
-            ${apts.map(a => `<option value="${a.id}">${esc(t('login.aptOption', { number: a.number }))}</option>`).join('')}
+            ${apts.map(a => `<option value="${esc(a.id)}">${esc(t('login.aptOption', { number: a.number }))}</option>`).join('')}
           </select>
         </div>
         <div id="role-fields-tenant"></div>
@@ -133,6 +133,7 @@ export async function renderLogin(onSuccess) {
       const roleFieldsEl = fieldsEl.querySelector('#role-fields-tenant');
       const pwdFields = fieldsEl.querySelector('#pwd-fields');
       let userKind = 'tenant';
+      let chosen = null;   // explicit role click; reset when the apartment changes
       const renderPwd = () => {
         const apt = apts.find(a => a.id === sel.value);
         if (!apt) {
@@ -141,24 +142,12 @@ export async function renderLogin(onSuccess) {
           setGoogleButtonState(fieldsEl, 'idle');
           return;
         }
-        // Default role:
-        //   - renter-occupied apartments → 'tenant'
-        //   - owner-occupied apartments → 'owner'
-        // The toggle is shown whenever both options are available so the user
-        // can pick the one they actually have a password for.
-        const hasRenterCreds = !!apt.hasPassword;
-        const hasOwnerCreds = !!apt.ownerId && !!apt.hasOwnerAccountPwd;
-        // Pick the most natural default for the picked apartment.
-        if (apt.occupantType === 'renter') userKind = userKind === 'owner' ? 'owner' : 'tenant';
-        else userKind = hasOwnerCreds ? 'owner' : 'tenant';
-
-        // Show the toggle when at least one of the two roles is selectable
-        // alongside the other (i.e., a meaningful choice exists). Renter-
-        // occupied apartments always show it; owner-occupied apartments show
-        // it only if there's an owner account configured (otherwise there's
-        // no meaningful choice — fall back to the renter/admin password flow).
-        const showToggle = (apt.occupantType === 'renter' && (hasRenterCreds || hasOwnerCreds))
-          || (apt.occupantType === 'owner' && hasOwnerCreds);
+        // Default role: renter-occupied apartments -> 'tenant', owner-occupied
+        // apartments with a linked owner -> 'owner'. The client no longer knows
+        // which credentials exist (the server stopped publishing that), so the
+        // toggle shows whenever a meaningful choice exists.
+        userKind = chosen ?? (apt.occupantType === 'renter' ? 'tenant' : (apt.ownerId ? 'owner' : 'tenant'));
+        const showToggle = apt.occupantType === 'renter' || !!apt.ownerId;
         if (showToggle) {
           setHTML(roleFieldsEl, `
             <div class="field" style="margin-top:6px">
@@ -177,6 +166,7 @@ export async function renderLogin(onSuccess) {
           `);
           roleFieldsEl.querySelectorAll('[data-uk]').forEach(seg => seg.addEventListener('click', () => {
             userKind = seg.dataset.uk;
+            chosen = userKind;
             roleFieldsEl.querySelectorAll('.segmented__opt').forEach(s => s.classList.toggle('segmented__opt--active', s.dataset.uk === userKind));
             seg.querySelector('input').checked = true;
             renderPwd();
@@ -186,47 +176,36 @@ export async function renderLogin(onSuccess) {
         }
 
         // Google-OAuth availability depends on the chosen role. Renter side
-        // looks at apt.hasOauth (apartment_email / apartment_recovery); owner
-        // side looks at hasOwnerOauth (owners.login_email / owner_recovery).
+        // looks at apt.hasOauth (apartment_recovery); owner
+        // side looks at hasOwnerOauth (owner_recovery).
         const oauthAvailable = userKind === 'owner' ? !!apt.hasOwnerOauth : !!apt.hasOauth;
         setGoogleButtonState(fieldsEl, oauthAvailable ? 'available' : 'unavailable');
 
-        // Whether the chosen credential set has a password yet. With PR F,
-        // admins always generate a random initial password when creating an
-        // apartment/owner — so this branch should only fire for legacy data
-        // where the password was never set. We refuse self-setup and tell
-        // the user to ask the admin (the admin can regenerate via Settings).
-        const hasPwd = userKind === 'owner' ? hasOwnerCreds : hasRenterCreds;
-
-        if (!hasPwd) {
-          setHTML(pwdFields, `
-            <div class="callout callout--warning">${esc(t('login.askAdminForInitial'))}</div>
-          `);
-        } else {
-          setHTML(pwdFields, `
-            <div class="field field--required">
-              <label class="field__label">${esc(t(userKind === 'owner' ? 'login.password.owner' : 'login.password'))}</label>
-              <input class="input" id="ap" type="password" autocomplete="current-password" required />
-            </div>
-            <div style="text-align:end; margin-top:-8px; margin-bottom:8px">
-              <button type="button" id="forgot-tenant-link" class="btn btn--ghost" style="font-size:12px; padding:4px 8px">${esc(t('login.forgotPassword'))}</button>
-            </div>
-          `);
-          setTimeout(() => pwdFields.querySelector('#ap')?.focus(), 30);
-          pwdFields.querySelector('#forgot-tenant-link')?.addEventListener('click', () => {
-            const apt = apts.find(a => a.id === sel.value);
-            if (!apt) return;
-            // For role='owner' the recovery flow is per-owner (not per-
-            // apartment) — route through the first-class owner reset.
-            if (userKind === 'owner' && apt.ownerId) {
-              openForgotPasswordDialog({ ownerId: apt.ownerId });
-            } else {
-              openForgotPasswordDialog({ apartment: apt, userKind: 'tenant' });
-            }
-          });
-        }
+        // Always render the password field; if the credential was never set the
+        // server refuses at submit with reason 'no_initial_password'.
+        setHTML(pwdFields, `
+          <div class="field field--required">
+            <label class="field__label">${esc(t(userKind === 'owner' ? 'login.password.owner' : 'login.password'))}</label>
+            <input class="input" id="ap" type="password" autocomplete="current-password" required />
+          </div>
+          <div style="text-align:end; margin-top:-8px; margin-bottom:8px">
+            <button type="button" id="forgot-tenant-link" class="btn btn--ghost" style="font-size:12px; padding:4px 8px">${esc(t('login.forgotPassword'))}</button>
+          </div>
+        `);
+        setTimeout(() => pwdFields.querySelector('#ap')?.focus(), 30);
+        pwdFields.querySelector('#forgot-tenant-link')?.addEventListener('click', () => {
+          const apt = apts.find(a => a.id === sel.value);
+          if (!apt) return;
+          // For role='owner' the recovery flow is per-owner (not per-
+          // apartment) — route through the first-class owner reset.
+          if (userKind === 'owner' && apt.ownerId) {
+            openForgotPasswordDialog({ ownerId: apt.ownerId });
+          } else {
+            openForgotPasswordDialog({ apartment: apt, userKind: 'tenant' });
+          }
+        });
       };
-      sel.addEventListener('change', renderPwd);
+      sel.addEventListener('change', () => { chosen = null; renderPwd(); });
       renderPwd();
       // Expose current userKind for the submit handler (closes over local `userKind`).
       fieldsEl._getUserKind = () => userKind;
@@ -289,17 +268,13 @@ export async function renderLogin(onSuccess) {
         // looking up the owner via apartment_owner_link. Renter role uses
         // the legacy apartment-based credentials.
         if (userKind === 'owner') {
-          if (!apt.ownerId || !apt.hasOwnerAccountPwd) {
+          if (!apt.ownerId) {
             toast(t('login.askAdminForInitial'), 'warning');
             return;
           }
           const pwd = fieldsEl.querySelector('#ap')?.value || '';
           await api.login({ mode: 'owner', ownerId: apt.ownerId, password: pwd });
         } else {
-          if (!apt.hasPassword) {
-            toast(t('login.askAdminForInitial'), 'warning');
-            return;
-          }
           const pwd = fieldsEl.querySelector('#ap')?.value || '';
           await api.login({ mode: 'tenant', apartmentId: aptId, password: pwd, userKind: 'tenant' });
         }
@@ -309,7 +284,18 @@ export async function renderLogin(onSuccess) {
       toast(t('login.success'), 'success');
       onSuccess();
     } catch (err) {
-      toast(err.message || t('common.error'), 'danger');
+      if (err?.data?.reason === 'no_initial_password') {
+        // Translate client-side; the server's message is Hebrew-only.
+        const pf = fieldsEl.querySelector('#pwd-fields');
+        if (pf) {
+          pf.querySelector('.callout--warning')?.remove();
+          pf.insertAdjacentHTML('afterbegin', `<div class="callout callout--warning">${esc(t('login.askAdminForInitial'))}</div>`);
+        } else {
+          toast(err.message || t('common.error'), 'danger');
+        }
+      } else {
+        toast(err.message || t('common.error'), 'danger');
+      }
     } finally {
       submitBtn.disabled = false;
     }

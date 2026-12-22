@@ -14,10 +14,12 @@
 //             Rate-limited per IP.
 
 import { json, error, uid, readJSON, pickStr } from '../../lib/util.js';
-import { loadSession } from '../../lib/session.js';
+import { loadSession, setCookie } from '../../lib/session.js';
+import { randomToken } from '../../lib/crypto.js';
 import { buildIdentityAuthURL } from '../../lib/identity-oauth.js';
 import { logAudit, checkRateLimit, recordFailedAttempt } from '../../lib/audit.js';
 
+const STATE_TTL_MIN = 30;
 const VALID_PURPOSES = new Set(['register', 'replace', 'reset']);
 
 export const onRequestPost = async ({ request, env }) => {
@@ -103,9 +105,11 @@ export const onRequestPost = async ({ request, env }) => {
   const url = new URL(request.url);
   const redirectURI = `${url.origin}/api/auth/identity-callback`;
   const state = uid('id-');
+  // Binds this flow to the browser that started it (see identity-callback).
+  const nonce = randomToken(32);
 
-  await db.prepare('INSERT INTO identity_oauth_state (state, purpose, scope) VALUES (?, ?, ?)')
-    .bind(state, purpose, scope).run();
+  await db.prepare('INSERT INTO identity_oauth_state (state, purpose, scope, nonce) VALUES (?, ?, ?, ?)')
+    .bind(state, purpose, scope, nonce).run();
   // Best-effort prune of expired state nonces (older than 30 minutes)
   db.prepare("DELETE FROM identity_oauth_state WHERE datetime(created_at) < datetime('now', '-30 minutes')").run().catch(() => {});
 
@@ -114,5 +118,7 @@ export const onRequestPost = async ({ request, env }) => {
     role: scope === 'master' ? 'admin' : 'tenant',
     userLabel, success: true, meta: { purpose, scope },
   });
-  return json({ url: buildIdentityAuthURL(env, redirectURI, state) });
+  const res = json({ url: buildIdentityAuthURL(env, redirectURI, state) });
+  setCookie(res, env, nonce, STATE_TTL_MIN * 60, request, 'vaad_oauth_nonce');
+  return res;
 };

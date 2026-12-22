@@ -14,7 +14,7 @@
 //     apartment (renter sessions of the same apartment are untouched).
 
 import { json, error, readJSON, pickStr } from '../../lib/util.js';
-import { hashPassword } from '../../lib/crypto.js';
+import { hashPassword, validatePassword } from '../../lib/crypto.js';
 import { disableAdmin2FA } from '../../lib/admin2fa.js';
 import { logAudit } from '../../lib/audit.js';
 
@@ -33,7 +33,13 @@ export const onRequestPost = async ({ request, env }) => {
   const role = String(body?.role || '').trim();
   const userKind = role === 'owner' ? 'owner' : 'tenant';
   if (!token || !newPassword) return error('שדות חובה חסרים', 400);
-  if (newPassword.length < 4) return error('הסיסמה החדשה חייבת לכלול 4 תווים לפחות', 400);
+  // One policy for every flavour (master admin, renter, owner, first-class
+  // owner), checked before any token lookup. Same shape as reset-apartment.js
+  // so the client real-time validator can render each rule.
+  const policy = validatePassword(newPassword);
+  if (!policy.ok) {
+    return error('הסיסמה לא עומדת במדיניות (8+ תווים, אות גדולה+קטנה, ספרה, סימול)', 400, { passwordPolicy: policy });
+  }
 
   const tokenHash = await sha256Hex(token);
 

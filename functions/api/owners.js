@@ -9,12 +9,21 @@ import { logAudit } from '../lib/audit.js';
 import { generateRandomPassword, hashPassword, validatePassword } from '../lib/crypto.js';
 import { stashPassword } from '../lib/password-stash.js';
 
-const SAFE_FIELDS = `o.id, o.name, o.phone, o.email, o.login_email AS loginEmail,
+const ADMIN_FIELDS = `o.id, o.name, o.phone, o.email, o.login_email AS loginEmail,
   o.notes, o.created_at AS createdAt, o.updated_at AS updatedAt,
   CASE WHEN o.password_hash IS NULL THEN 0 ELSE 1 END AS hasPassword,
   o.password_set_at AS passwordSetAt,
   (SELECT COUNT(*) FROM apartment_owner_link l WHERE l.owner_id = o.id) AS apartmentCount,
   CASE WHEN EXISTS(SELECT 1 FROM owner_admins WHERE owner_id = o.id) THEN 1 ELSE 0 END AS isAdmin`;
+
+// Same list minus `notes`, `login_email` and the credential metadata
+// (hasPassword, passwordSetAt, isAdmin). Name, phone and email stay: the
+// resident directory is deliberate, and views/about.js reads owner names.
+// Keep these two lists in step by hand; a test asserts the tenant projection
+// omits the columns. TENANT_FIELDS simply does not name them.
+const TENANT_FIELDS = `o.id, o.name, o.phone, o.email,
+  o.created_at AS createdAt, o.updated_at AS updatedAt,
+  (SELECT COUNT(*) FROM apartment_owner_link l WHERE l.owner_id = o.id) AS apartmentCount`;
 
 // Reads the multi-phone rows for one or many owners. Returns a Map keyed by
 // owner_id whose value is an ordered array of { id, label, phone }.
@@ -54,8 +63,9 @@ async function replacePhones(db, ownerId, phones) {
 
 export const onRequestGet = async ({ request, env }) => {
   const r = await requireRead(env, request); if (r.error) return r.error;
+  const fields = r.sess.role === 'admin' ? ADMIN_FIELDS : TENANT_FIELDS;
   const rows = await env.DB.prepare(
-    `SELECT ${SAFE_FIELDS} FROM owners o ORDER BY o.name`
+    `SELECT ${fields} FROM owners o ORDER BY o.name`
   ).all();
   const owners = rows.results || [];
   const phonesMap = await loadPhonesByOwner(env.DB, owners.map(o => o.id));
@@ -107,7 +117,7 @@ export const onRequestPost = async ({ request, env }) => {
   // Stash plaintext for admin re-display.
   await stashPassword(env.DB, env, 'owner', id, initialPassword);
   await logAudit(env.DB, request, { event: 'owner_created', role: 'admin', userLabel: 'מנהל', meta: { id, name }, success: true });
-  const row = await env.DB.prepare(`SELECT ${SAFE_FIELDS} FROM owners o WHERE o.id = ?`).bind(id).first();
+  const row = await env.DB.prepare(`SELECT ${ADMIN_FIELDS} FROM owners o WHERE o.id = ?`).bind(id).first();
   const phonesMap = await loadPhonesByOwner(env.DB, [id]);
   return json({ ...row, phones: phonesMap.get(id) || [], initialPassword }, { status: 201 });
 };
@@ -139,7 +149,7 @@ export const onRequestPut = async ({ request, env }) => {
   }
   if (phones) await replacePhones(env.DB, id, phones);
   await logAudit(env.DB, request, { event: 'owner_updated', role: 'admin', userLabel: 'מנהל', meta: { id }, success: true });
-  const row = await env.DB.prepare(`SELECT ${SAFE_FIELDS} FROM owners o WHERE o.id = ?`).bind(id).first();
+  const row = await env.DB.prepare(`SELECT ${ADMIN_FIELDS} FROM owners o WHERE o.id = ?`).bind(id).first();
   const phonesMap = await loadPhonesByOwner(env.DB, [id]);
   return json({ ...row, phones: phonesMap.get(id) || [] });
 };

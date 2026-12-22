@@ -1,10 +1,10 @@
 // POST /api/auth/login
-// Body: { mode: 'admin' | 'tenant', password, apartmentId?, newPassword?, userKind? }
+// Body: { mode: 'admin' | 'tenant', password, apartmentId?, userKind? }
 // - admin: validates against admin_auth row
 // - tenant: validates against either the apartment's renter credentials
 //           (apartments.password_hash) or its owner credentials
 //           (apartment_owner_auth.password_hash) depending on userKind.
-//           First-time setup applies per-credential. Both renter and owner
+//           A missing credential is refused (admin provisions it). Both renter and owner
 //           sessions get role='admin' if the apartment is in apartment_admins.
 
 import { json, error, readJSON, pickStr, clientIP } from '../../lib/util.js';
@@ -27,10 +27,9 @@ export const onRequestPost = async ({ request, env }) => {
   }
   if (mode === 'tenant') {
     const apartmentId = pickStr(body.apartmentId, 80);
-    const newPassword = pickStr(body.newPassword, 200);
     const rawKind = pickStr(body.userKind, 16);
     const userKind = rawKind === 'owner' ? 'owner' : 'tenant';
-    return loginTenant({ db, env, request, apartmentId, password, newPassword, userKind });
+    return loginTenant({ db, env, request, apartmentId, password, userKind });
   }
   if (mode === 'owner') {
     // First-class owner login. Picks the owner via ownerId (from the public
@@ -102,7 +101,7 @@ async function loginAdmin({ db, env, request, password, totpCode }) {
   return res;
 }
 
-async function loginTenant({ db, env, request, apartmentId, password, newPassword, userKind }) {
+async function loginTenant({ db, env, request, apartmentId, password, userKind }) {
   if (!apartmentId) return error('יש לבחור דירה', 400);
   const apt = await db.prepare('SELECT id, number FROM apartments WHERE id = ?').bind(apartmentId).first();
   if (!apt) return error('דירה לא קיימת', 404);
@@ -130,34 +129,12 @@ async function loginTenant({ db, env, request, apartmentId, password, newPasswor
     return error('יותר מדי ניסיונות כושלים. נסו שוב מאוחר יותר.', 429, { retryAfterSec: rl.retryAfterSec });
   }
 
-  // First-time setup: no credentials stored yet for this user-kind.
+  // No credential stored yet for this user-kind: the admin must provision it.
+  // Self-setup would let any unauthenticated caller claim the apartment.
   if (!credRow?.h) {
-    const setPwd = newPassword || password;
-    if (!setPwd || setPwd.length < 4) {
-      return error('בכניסה הראשונה יש להגדיר סיסמה של 4 תווים לפחות', 400);
-    }
-    const h = await hashPassword(setPwd, Number(env.PBKDF2_ITERATIONS || 100000));
-    if (userKind === 'owner') {
-      await db.prepare(
-        `INSERT INTO apartment_owner_auth (apartment_id, password_hash, password_salt, iterations, password_set_at, updated_at)
-         VALUES (?, ?, ?, ?, datetime('now'), datetime('now'))
-         ON CONFLICT(apartment_id) DO UPDATE SET
-           password_hash = excluded.password_hash,
-           password_salt = excluded.password_salt,
-           iterations = excluded.iterations,
-           password_set_at = excluded.password_set_at,
-           updated_at = excluded.updated_at`
-      ).bind(apt.id, h.hash, h.salt, h.iterations).run();
-    } else {
-      await db.prepare('UPDATE apartments SET password_hash = ?, password_salt = ?, iterations = ?, password_set_at = datetime(\'now\'), updated_at = datetime(\'now\') WHERE id = ?')
-        .bind(h.hash, h.salt, h.iterations, apt.id).run();
-    }
-    await clearAttempts(db, request, bucket);
-    const session = await createSession(db, { role, apartmentId: apt.id, userLabel, userKind }, env, request);
-    await logAudit(db, request, { event: 'login_first', role, userLabel, apartmentId: apt.id, success: true, meta: { userKind } });
-    const res = json({ ok: true, role, userLabel, apartmentId: apt.id, userKind, firstLogin: true, expiresAt: session.expiresAt });
-    setCookie(res, env, session.token, 60 * 60 * Number(env.SESSION_TTL_HOURS || 12), request);
-    return res;
+    await recordFailedAttempt(db, request, bucket);
+    await logAudit(db, request, { event: 'login_failed', role, userLabel, apartmentId: apt.id, success: false, meta: { userKind, reason: 'no_initial_password' } });
+    return error('לא נמצאה סיסמה ראשונית. פנה למנהל הוועד.', 401, { reason: 'no_initial_password' });
   }
 
   if (!password) {
@@ -215,8 +192,9 @@ async function loginOwner({ db, env, request, ownerId, loginEmail, password }) {
   // No password set: admin hasn't initialized this owner yet. Mirror the
   // renter flow — refuse self-setup, point the user back to the admin.
   if (!owner.h) {
+    await recordFailedAttempt(db, request, bucket);
     await logAudit(db, request, { event: 'login_failed', role: 'tenant', userLabel, success: false, meta: { userKind: 'owner', ownerId: owner.id, reason: 'no_initial_password' } });
-    return error('לא נמצאה סיסמה ראשונית. פנה למנהל הוועד.', 401);
+    return error('לא נמצאה סיסמה ראשונית. פנה למנהל הוועד.', 401, { reason: 'no_initial_password' });
   }
 
   if (!password) {

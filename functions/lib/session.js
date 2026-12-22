@@ -24,10 +24,10 @@ function cookieAttributes(env, maxAgeSec, isLocal) {
   return attrs;
 }
 
-export function setCookie(response, env, value, maxAgeSec, request) {
+export function setCookie(response, env, value, maxAgeSec, request, name = null) {
   const isLocal = new URL(request.url).hostname === 'localhost' || new URL(request.url).hostname === '127.0.0.1';
   const attrs = cookieAttributes(env, maxAgeSec, isLocal);
-  attrs[0] = `${env.COOKIE_NAME || COOKIE_NAME}=${value}`;
+  attrs[0] = `${name || env.COOKIE_NAME || COOKIE_NAME}=${value}`;
   response.headers.append('Set-Cookie', attrs.join('; '));
 }
 
@@ -35,11 +35,14 @@ export function clearCookie(response, env, request) {
   setCookie(response, env, '', 0, request);
 }
 
-export function readCookie(request, env) {
-  const name = env.COOKIE_NAME || COOKIE_NAME;
+export function readNamedCookie(request, name) {
   const raw = request.headers.get('Cookie') || '';
   const m = raw.match(new RegExp(`(?:^|; )${name}=([^;]+)`));
   return m ? m[1] : null;
+}
+
+export function readCookie(request, env) {
+  return readNamedCookie(request, env.COOKIE_NAME || COOKIE_NAME);
 }
 
 async function ensureSecret(env) {

@@ -12,9 +12,7 @@ export const onRequestGet = async ({ env }) => {
   const rows = await env.DB.prepare(
     `SELECT o.id,
             GROUP_CONCAT(a.number, ',') AS apartmentNumbers,
-            CASE WHEN o.password_hash IS NULL THEN 0 ELSE 1 END AS hasPassword,
-            CASE WHEN (o.login_email IS NULL OR o.login_email = '')
-                  AND (orec.email IS NULL OR orec.email = '')
+            CASE WHEN (orec.email IS NULL OR orec.email = '')
                  THEN 0 ELSE 1 END AS hasOauth
        FROM owners o
        LEFT JOIN owner_recovery orec ON orec.owner_id = o.id
@@ -25,7 +23,6 @@ export const onRequestGet = async ({ env }) => {
   ).all();
   const owners = (rows.results || []).map(r => ({
     id: r.id,
-    hasPassword: !!r.hasPassword,
     hasOauth: !!r.hasOauth,
     apartmentNumbers: String(r.apartmentNumbers || '')
       .split(',')

@@ -9,14 +9,29 @@ import { logAudit } from '../lib/audit.js';
 import { generateRandomPassword, hashPassword } from '../lib/crypto.js';
 import { stashPassword, wipePassword } from '../lib/password-stash.js';
 
-// SAFE_FIELDS — joins owners (the new first-class entity) via apartment_owner_link.
+// ADMIN_FIELDS — joins owners (the new first-class entity) via apartment_owner_link.
 // ownerId/ownerName/ownerPhone/ownerEmail are sourced from `owners` when a link
 // exists; legacy apartment_occupancy.owner_* fields are kept for backwards
 // compat (older rows might still have them populated even after migration).
-const SAFE_FIELDS = `a.id, a.number, a.owner, a.phone, a.notes, a.active_from AS activeFrom,
+const ADMIN_FIELDS = `a.id, a.number, a.owner, a.phone, a.notes, a.active_from AS activeFrom,
   CASE WHEN a.password_hash IS NULL THEN 0 ELSE 1 END AS hasPassword,
   a.password_set_at AS passwordSetAt,
   CASE WHEN aa.apartment_id IS NULL THEN 0 ELSE 1 END AS isAdmin,
+  ae.email AS email,
+  COALESCE(occ.occupant_type, 'owner') AS occupantType,
+  l.owner_id AS ownerId,
+  COALESCE(o.name,  occ.owner_name)  AS ownerName,
+  COALESCE(o.phone, occ.owner_phone) AS ownerPhone,
+  COALESCE(o.email, occ.owner_email) AS ownerEmail,
+  COALESCE(asset.asset_type, 'apartment') AS assetType,
+  asset.asset_type_other AS assetTypeOther`;
+
+// Same list minus the committee's private `notes` and the credential metadata
+// (hasPassword, isAdmin, passwordSetAt). The resident directory (owner, phone,
+// email, ownerName/Phone/Email) deliberately stays. Keep these two lists in
+// step by hand; a test asserts the tenant projection omits the columns.
+// TENANT_FIELDS simply does not name them, so no code path can leak them.
+const TENANT_FIELDS = `a.id, a.number, a.owner, a.phone, a.active_from AS activeFrom,
   ae.email AS email,
   COALESCE(occ.occupant_type, 'owner') AS occupantType,
   l.owner_id AS ownerId,
@@ -130,8 +145,9 @@ async function saveOwnerLink(db, apartmentId, body) {
 
 export const onRequestGet = async ({ request, env }) => {
   const r = await requireRead(env, request); if (r.error) return r.error;
+  const fields = r.sess.role === 'admin' ? ADMIN_FIELDS : TENANT_FIELDS;
   const rows = await env.DB.prepare(
-    `SELECT ${SAFE_FIELDS} ${FROM_CLAUSE} ORDER BY CAST(a.number AS INTEGER), a.number`
+    `SELECT ${fields} ${FROM_CLAUSE} ORDER BY CAST(a.number AS INTEGER), a.number`
   ).all();
   return json({ apartments: rows.results });
 };
@@ -189,7 +205,7 @@ export const onRequestPost = async ({ request, env }) => {
     await stashPassword(env.DB, env, 'apartment-tenant', id, initialPassword);
   }
   await logAudit(env.DB, request, { event: 'apartment_created', role: 'admin', userLabel: 'מנהל', meta: { number, occupantType }, success: true });
-  const row = await env.DB.prepare(`SELECT ${SAFE_FIELDS} ${FROM_CLAUSE} WHERE a.id = ?`).bind(id).first();
+  const row = await env.DB.prepare(`SELECT ${ADMIN_FIELDS} ${FROM_CLAUSE} WHERE a.id = ?`).bind(id).first();
   return json({ ...row, initialPassword }, { status: 201 });
 };
 
@@ -225,7 +241,7 @@ export const onRequestPut = async ({ request, env }) => {
     catch (e) { return error(String(e.message || e), 400); }
   }
   await logAudit(env.DB, request, { event: 'apartment_updated', role: 'admin', userLabel: 'מנהל', success: true });
-  const row = await env.DB.prepare(`SELECT ${SAFE_FIELDS} ${FROM_CLAUSE} WHERE a.id = ?`).bind(id).first();
+  const row = await env.DB.prepare(`SELECT ${ADMIN_FIELDS} ${FROM_CLAUSE} WHERE a.id = ?`).bind(id).first();
   return json(row);
 };
 

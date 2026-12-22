@@ -32,13 +32,23 @@ case "$TARGET" in
   *) echo "usage: $(basename "$0") [prod|demo]" >&2; exit 2 ;;
 esac
 
+# --branch is pinned to the project's production branch on purpose.
+#
+# `wrangler pages deploy` otherwise infers the branch from git. Any branch
+# that isn't the production one publishes a PREVIEW deployment to
+# <branch>.<project>.pages.dev and leaves the live site untouched — while
+# still printing "Deployment complete!", so it reads as a successful deploy.
+# That silently stranded a release once (2026-12-15: work deployed from a
+# feature branch, production kept serving a five-week-old build).
+BRANCH="main"
+
 [ -f "$TREE/wrangler.toml" ] || { echo "no wrangler.toml in $TREE" >&2; exit 2; }
 cd "$TREE" || exit 2
 
-echo "deploying $PROJECT from $TREE"
+echo "deploying $PROJECT from $TREE (branch=$BRANCH -> production)"
 for i in $(seq 1 "$ATTEMPTS"); do
   echo "── attempt $i/$ATTEMPTS at $(date '+%H:%M:%S')"
-  if npx wrangler pages deploy ./public --project-name="$PROJECT"; then
+  if npx wrangler pages deploy ./public --project-name="$PROJECT" --branch "$BRANCH"; then
     echo "✅ deployed on attempt $i"
     exit 0
   fi
