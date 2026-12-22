@@ -249,3 +249,39 @@ test('new i18n keys exist in both languages and both trees', () => {
     }
   }
 });
+
+for (const rel of ['../schema.sql', '../demo/schema.sql']) {
+  test(`${rel} does not rewrite expense end dates on deploy`, () => {
+    const sql = readFileSync(join(__dir, rel), 'utf8');
+    assert.ok(!/UPDATE\s+expenses\s+SET\s+end_date/i.test(sql),
+      'a one-time migration left in place runs on every deploy');
+  });
+}
+
+// An INSERT ... SELECT (or UPDATE/DELETE on app data) in a schema file runs on
+// every deploy, so it is a permanent data migration over existing rows.
+for (const rel of ['../schema.sql', '../demo/schema.sql']) {
+  test(`${rel} has no INSERT ... SELECT data migrations`, () => {
+    const sql = readFileSync(join(__dir, rel), 'utf8')
+      .replace(/^\s*--.*$/gm, '');
+    const stmts = sql.split(';');
+    const bad = stmts.filter(s => /\bINSERT\s+(OR\s+\w+\s+)?INTO\b[\s\S]*?\bSELECT\b/i.test(s)
+      && !/\bVALUES\b/i.test(s.split(/\bSELECT\b/i)[0]));
+    assert.deepEqual(bad.map(s => s.trim().slice(0, 60)), [],
+      'INSERT ... SELECT re-runs on every deploy and undoes deletions');
+  });
+}
+
+// Schema files re-run on every deploy, so any statement that rewrites or
+// removes existing rows is a permanent data migration. FK actions such as
+// "ON DELETE CASCADE" / "ON UPDATE SET NULL" are DDL and are not matched.
+for (const rel of ['../schema.sql', '../demo/schema.sql']) {
+  test(`${rel} has no UPDATE or DELETE data statements`, () => {
+    const sql = readFileSync(join(__dir, rel), 'utf8').replace(/^\s*--.*$/gm, '');
+    const found = [];
+    for (const m of sql.matchAll(/\bUPDATE\s+(?:OR\s+\w+\s+)?[\w"`.\[\]]+\s+SET\b|\bDELETE\s+FROM\b/gi)) {
+      found.push(sql.slice(m.index, m.index + 60).replace(/\s+/g, ' '));
+    }
+    assert.deepEqual(found, [], 'UPDATE/DELETE in a schema file runs on every deploy');
+  });
+}

@@ -38,6 +38,10 @@ curl -X POST -H "x-cron-secret: <YOUR_CRON_SECRET>" \
   https://<cf-cron-worker>.<cf-account-subdomain>.workers.dev/run-extend
 ```
 
+### שדרוג מגרסה ללא טבלת `owners`
+
+גרסאות ישנות של `schema.sql` מילאו בעלים בכל הרצה. המיגרציה הוסרה כי היא יצרה מחדש בעלים שנמחקו. אם אתם משדרגים מסד נתונים שקדם לטבלת `owners`, הריצו **פעם אחת, ידנית**, לאחר החלת הסכימה, את אותן שתי פקודות SQL המופיעות ב-[operations.md](../operations.md#upgrading-from-a-version-without-the-owners-table). אין להחזיר אותן ל-`schema.sql`.
+
 ## דומיין מותאם
 
 ב-Dashboard של Cloudflare:

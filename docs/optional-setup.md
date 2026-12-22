@@ -208,7 +208,7 @@ npx wrangler d1 execute <your-d1-name> --remote --command \
   "UPDATE admin_auth SET password_hash = 'NEEDS_INIT', password_salt = 'NEEDS_INIT' WHERE id = 1"
 ```
 
-After running this, log in with `1234`, re-verify a recovery account in Settings, and then change the password.
+After running this, log in with the bootstrap password `1234`. You are taken straight to a **set password** screen: choose a new password there, no current password and no Google account needed. Until you do, the rest of the admin area refuses every request. **Then** re-verify a recovery account in Settings (the order matters: Settings is not reachable until the new password is set).
 
 ### If a tenant can't recover their apartment password
 

@@ -17,7 +17,7 @@
 // allows them — the global middleware default forbids inline scripts.
 
 import { json, error, readJSON, pickStr, pickInt, uid } from '../lib/util.js';
-import { requireRead, requireSession } from '../lib/guard.js';
+import { requireRead, requireSession, sessionCanActForApartment, apartmentScope } from '../lib/guard.js';
 import { logAudit } from '../lib/audit.js';
 
 const SAFE_FIELDS = `id, serial, apartment_id AS apartmentId, apartment_number AS apartmentNumber,
@@ -45,7 +45,7 @@ export const onRequestGet = async ({ request, env }) => {
   if (id) {
     const row = await env.DB.prepare(`SELECT ${SAFE_FIELDS} FROM receipts WHERE id = ?`).bind(id).first();
     if (!row) return error('הקבלה לא נמצאה', 404);
-    if (r.sess.role === 'tenant' && row.apartmentId !== r.sess.apartmentId) {
+    if (!(await sessionCanActForApartment(env.DB, r.sess, row.apartmentId))) {
       return error('אין הרשאה לצפות בקבלה זו', 403);
     }
     const receipt = shapeRow(row);
@@ -82,9 +82,11 @@ export const onRequestGet = async ({ request, env }) => {
   const where = [];
   const params = [];
   // Tenants are limited to their own apartment regardless of query param.
+  // Owner sessions carry apartmentId null and see every apartment they own.
   if (r.sess.role === 'tenant') {
-    where.push('apartment_id = ?');
-    params.push(r.sess.apartmentId);
+    const scope = apartmentScope(r.sess);
+    where.push(scope.sql);
+    params.push(...scope.params);
   } else if (aptId) {
     where.push('apartment_id = ?');
     params.push(aptId);
@@ -106,7 +108,7 @@ export const onRequestPost = async ({ request, env }) => {
   if (month < 1 || month > 12) return error('חודש לא תקף', 400);
 
   // Tenant can only issue for their own apartment.
-  if (r.sess.role !== 'admin' && r.sess.apartmentId !== apartmentId) {
+  if (!(await sessionCanActForApartment(env.DB, r.sess, apartmentId))) {
     return error('ניתן להפיק קבלה לדירה שלך בלבד', 403);
   }
 

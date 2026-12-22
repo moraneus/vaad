@@ -53,6 +53,7 @@ export const onRequestPost = async ({ request, env }) => {
 
   await logAudit(db, request, { event: 'oauth_login_started', role: 'tenant', userLabel: 'oauth', success: true });
   const res = json({ url: buildIdentityAuthURL(env, redirectURI, state) });
-  setCookie(res, env, nonce, STATE_TTL_MIN * 60, request, 'vaad_oauth_nonce');
+  // Keyed by state so two flows in parallel tabs do not overwrite each other.
+  setCookie(res, env, nonce, STATE_TTL_MIN * 60, request, `vaad_oauth_nonce_${state}`);
   return res;
 };

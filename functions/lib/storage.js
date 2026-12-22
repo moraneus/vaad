@@ -126,8 +126,16 @@ export async function resolveDocStorage(db, docId) {
 
 // Stream a document. Returns { body, contentType, contentLength } — the
 // caller wraps this in a Response with whatever headers it wants.
-export async function downloadDoc(db, env, docId) {
-  const meta = await resolveDocStorage(db, docId);
+//
+// `preResolved` lets a caller that has already selected the storage columns
+// hand them over (same shape resolveDocStorage returns) instead of paying
+// another D1 round trip for the row it just read. The bulk export does this
+// because there a per-document query is a per-document subrequest, and the
+// free plan allows 50 per request — see
+// functions/api/admin/export-documents.js. Callers that omit it behave
+// exactly as before.
+export async function downloadDoc(db, env, docId, preResolved = null) {
+  const meta = preResolved || await resolveDocStorage(db, docId);
   if (!meta) throw new Error('not found');
   if (meta.storage === 'r2') {
     const obj = await r2Get(env, meta.r2Key);

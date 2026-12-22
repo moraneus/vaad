@@ -108,7 +108,12 @@ export async function loadSession(db, request, env) {
             s.apartment_id AS apartmentId, s.user_label AS userLabel,
             s.expires_at AS expiresAt,
             COALESCE(suk.user_kind, 'tenant') AS userKind,
-            so.owner_id AS ownerId
+            so.owner_id AS ownerId,
+            -- 1 while admin_auth still holds the 'NEEDS_INIT' sentinel. Carried
+            -- on the session read so the bootstrap gate costs no extra query
+            -- (a bulk export sits at 49 of the 50 free-plan subrequests, 50 when the
+            -- middleware's 1% session prune fires — see export-documents.js).
+            (SELECT password_hash = 'NEEDS_INIT' FROM admin_auth WHERE id = 1) AS adminUnset
        FROM sessions s
        LEFT JOIN session_user_kind suk ON suk.session_id = s.id
        LEFT JOIN session_owner so ON so.session_id = s.id

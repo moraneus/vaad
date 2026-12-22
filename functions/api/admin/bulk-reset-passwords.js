@@ -16,17 +16,17 @@
 // Set deduplication below.
 
 import { json, error, readJSON, pickStr } from '../../lib/util.js';
-import { loadSession } from '../../lib/session.js';
+import { requireMasterAdmin } from '../../lib/guard.js';
 import { hashPassword, validatePassword } from '../../lib/crypto.js';
 import { stashPassword } from '../../lib/password-stash.js';
 import { logAudit } from '../../lib/audit.js';
 
 export const onRequestPost = async ({ request, env }) => {
   const db = env.DB;
-  const sess = await loadSession(db, request, env);
   // Master admin only — apartment-admins shouldn't be able to bulk-reset
   // passwords across the building.
-  if (!sess || sess.role !== 'admin' || sess.apartmentId) return error('אין הרשאה', 403);
+  const guard = await requireMasterAdmin(env, request); if (guard.error) return guard.error;
+  const sess = guard.sess;
 
   let body; try { body = await readJSON(request); } catch { return error('בקשה לא תקינה'); }
   const newPassword = pickStr(body.newPassword, 200);

@@ -203,9 +203,6 @@ CREATE TABLE IF NOT EXISTS user_password_secrets (
   PRIMARY KEY (scope, scope_id)
 );
 
--- NOTE: these two tables MUST stay above the owner migration below —
--- it LEFT JOINs both, so creating them later makes schema.sql fail on a
--- fresh database with "no such table". (Fixed 2026-08-15.)
 -- Apartment occupancy metadata. Singleton-per-apartment. Stored separately
 -- from `apartments` so adding the columns is idempotent (D1 doesn't support
 -- conditional ALTER). When no row exists for an apartment, the apartment is
@@ -236,27 +233,6 @@ CREATE TABLE IF NOT EXISTS apartment_owner_auth (
   password_set_at TEXT,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
-
--- One-time idempotent migration. For every apartment without an existing
--- owner link, create an owners row from the legacy fields and link it.
--- Re-running is a no-op (NOT EXISTS guards everything).
-INSERT INTO owners (id, name, phone, email, password_hash, password_salt, iterations, password_set_at)
-SELECT 'own-' || a.id,
-       COALESCE(NULLIF(occ.owner_name, ''), NULLIF(a.owner, ''), 'בעלים דירה ' || a.number),
-       COALESCE(NULLIF(occ.owner_phone, ''), NULLIF(a.phone, '')),
-       NULLIF(occ.owner_email, ''),
-       aoa.password_hash, aoa.password_salt, aoa.iterations, aoa.password_set_at
-  FROM apartments a
-  LEFT JOIN apartment_occupancy   occ ON occ.apartment_id = a.id
-  LEFT JOIN apartment_owner_auth  aoa ON aoa.apartment_id = a.id
- WHERE NOT EXISTS (SELECT 1 FROM apartment_owner_link l WHERE l.apartment_id = a.id)
-   AND NOT EXISTS (SELECT 1 FROM owners o WHERE o.id = 'own-' || a.id);
-
-INSERT INTO apartment_owner_link (apartment_id, owner_id)
-SELECT a.id, 'own-' || a.id
-  FROM apartments a
- WHERE NOT EXISTS (SELECT 1 FROM apartment_owner_link l WHERE l.apartment_id = a.id)
-   AND EXISTS (SELECT 1 FROM owners o WHERE o.id = 'own-' || a.id);
 
 
 -- Owner recovery identity. Parallel to apartment_recovery but for the owner
@@ -1032,15 +1008,6 @@ CREATE TABLE IF NOT EXISTS other_income_contact_link (
 );
 CREATE INDEX IF NOT EXISTS idx_other_income_contact ON other_income_contact_link(contact_id);
 
-
--- One-time normalization (idempotent): the new model has only two derived
--- statuses (in_progress / done). Legacy 'closed' and 'paused' expense rows are
--- migrated by closing them with an end_date if one isn't already set. After
--- this runs once the expenses.status column is no longer consulted by the app.
-UPDATE expenses
-   SET end_date = date('now')
- WHERE status IN ('closed', 'paused')
-   AND (end_date IS NULL OR end_date = '');
 
 
 -- Committee log ("יומן ועד"): the committee's private record of work done and

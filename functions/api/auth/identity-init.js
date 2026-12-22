@@ -119,6 +119,7 @@ export const onRequestPost = async ({ request, env }) => {
     userLabel, success: true, meta: { purpose, scope },
   });
   const res = json({ url: buildIdentityAuthURL(env, redirectURI, state) });
-  setCookie(res, env, nonce, STATE_TTL_MIN * 60, request, 'vaad_oauth_nonce');
+  // Keyed by state so two flows in parallel tabs do not overwrite each other.
+  setCookie(res, env, nonce, STATE_TTL_MIN * 60, request, `vaad_oauth_nonce_${state}`);
   return res;
 };

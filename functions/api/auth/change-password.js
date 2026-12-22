@@ -11,6 +11,7 @@
 
 import { json, error, readJSON, pickStr } from '../../lib/util.js';
 import { hashPassword, verifyPassword, validatePassword } from '../../lib/crypto.js';
+import { isMasterAdmin } from '../../lib/guard.js';
 import { loadSession } from '../../lib/session.js';
 import { logAudit } from '../../lib/audit.js';
 import { wipePassword } from '../../lib/password-stash.js';
@@ -37,23 +38,59 @@ export const onRequestPost = async ({ request, env }) => {
   if (kind === 'admin') {
     // Master admin only — admin role AND no apartmentId. This blocks
     // apartment-admins from rotating the global admin password.
-    if (sess.role !== 'admin' || sess.apartmentId) return error('אין הרשאה', 403);
-    // Gate: master admin must have a Google-verified recovery email before
-    // changing the password. Without it, a forgotten password is unrecoverable
-    // except by editing D1 directly.
-    const recovery = await db.prepare('SELECT email FROM admin_recovery WHERE id = 1').first();
-    if (!recovery?.email) {
-      return json({
-        error: 'לפני שינוי סיסמה יש לאמת חשבון Google לאיפוס סיסמה. עבור להגדרות → אבטחה → "אימות זהות עם Google".',
-        requiresIdentityVerification: true,
-      }, { status: 403 });
-    }
+    if (!isMasterAdmin(sess)) return error('אין הרשאה', 403);
     const row = await db.prepare('SELECT password_hash AS h, password_salt AS s, iterations AS i FROM admin_auth WHERE id = 1').first();
-    const ok = await verifyPassword(currentPassword, row.h, row.s, row.i);
-    if (!ok) return error('סיסמת מנהל נוכחית שגויה', 401);
+    // First install: the sentinel means there is no password to verify, and
+    // Google recovery (optional setup, 412 without OAuth credentials) cannot
+    // be a precondition for setting the very first one, or a fresh deploy
+    // would be locked out for good. Both gates apply from the second change on.
+    const bootstrap = row?.h === 'NEEDS_INIT';
+    if (!bootstrap) {
+      // Gate: master admin must have a Google-verified recovery email before
+      // changing the password. Without it, a forgotten password is unrecoverable
+      // except by editing D1 directly.
+      const recovery = await db.prepare('SELECT email FROM admin_recovery WHERE id = 1').first();
+      if (!recovery?.email) {
+        return json({
+          error: 'לפני שינוי סיסמה יש לאמת חשבון Google לאיפוס סיסמה. עבור להגדרות → אבטחה → "אימות זהות עם Google".',
+          requiresIdentityVerification: true,
+        }, { status: 403 });
+      }
+      const ok = await verifyPassword(currentPassword, row.h, row.s, row.i);
+      if (!ok) return error('סיסמת מנהל נוכחית שגויה', 401);
+    }
     const h = await hashPassword(newPassword, Number(env.PBKDF2_ITERATIONS || 100000));
-    await db.prepare('UPDATE admin_auth SET password_hash = ?, password_salt = ?, iterations = ?, updated_at = datetime(\'now\') WHERE id = 1')
-      .bind(h.hash, h.salt, h.iterations).run();
+    if (!bootstrap) {
+      await db.prepare('UPDATE admin_auth SET password_hash = ?, password_salt = ?, iterations = ?, updated_at = datetime(\'now\') WHERE id = 1')
+        .bind(h.hash, h.salt, h.iterations).run();
+    } else {
+      // Everything created while the published password was the only credential
+      // is untrusted: a session someone opened with it and left idle, a Google
+      // recovery address they registered, and any reset token or OAuth state
+      // minted through it. One atomic batch, so a failure part-way cannot clear
+      // the sentinel and leave the persistence behind. Cleanup runs first and is
+      // guarded on the sentinel still standing, so the losing side of a race is
+      // a no-op; the password write is last and is a compare-and-swap, giving
+      // exactly one winner. The recovery address goes before the tokens so none
+      // can be minted in the gap. Bootstrap only: a later change never touches
+      // a legitimately registered address.
+      const STILL = "EXISTS (SELECT 1 FROM admin_auth WHERE id = 1 AND password_hash = 'NEEDS_INIT')";
+      const out = await db.batch([
+        db.prepare(`UPDATE admin_recovery SET email = NULL, verified_at = NULL, updated_at = datetime('now') WHERE id = 1 AND ${STILL}`),
+        db.prepare(`DELETE FROM password_reset_tokens WHERE type = 'admin' AND ${STILL}`),
+        db.prepare(`DELETE FROM identity_oauth_state WHERE scope = 'master' AND ${STILL}`),
+        db.prepare(
+          `DELETE FROM sessions
+            WHERE role = 'admin' AND apartment_id IS NULL AND id != ?
+              AND id NOT IN (SELECT session_id FROM session_owner)
+              AND id NOT IN (SELECT session_id FROM session_user_kind WHERE user_kind = 'owner')
+              AND ${STILL}`
+        ).bind(sess.id),
+        db.prepare("UPDATE admin_auth SET password_hash = ?, password_salt = ?, iterations = ?, updated_at = datetime('now') WHERE id = 1 AND password_hash = 'NEEDS_INIT'")
+          .bind(h.hash, h.salt, h.iterations),
+      ]);
+      if (!out[out.length - 1]?.meta?.changes) return error('הסיסמה כבר הוגדרה. התחברו מחדש.', 409);
+    }
     await logAudit(db, request, { event: 'admin_password_changed', role: 'admin', userLabel: 'מנהל', success: true });
     return json({ ok: true });
   }

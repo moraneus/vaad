@@ -64,7 +64,7 @@ openssl rand -base64 48 | npx wrangler pages secret put SESSION_SECRET    --proj
 npx wrangler pages secret put GOOGLE_CLIENT_ID                            --project-name=<cf-pages-project>
 npx wrangler pages secret put GOOGLE_CLIENT_SECRET                        --project-name=<cf-pages-project>
 npx wrangler pages deploy ./public --project-name=<cf-pages-project>      # redeploy with secrets
-# Open the URL → log in as admin (1234) → change password → connect Drive → fill in settings
+# Open the URL → log in as admin (1234) → set a real password when prompted → connect Drive → fill in settings
 ```
 
 If anything in the above is unfamiliar, follow the detailed walkthrough below.
@@ -309,8 +309,8 @@ should list `SESSION_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`.
 
 1. Open `https://<cf-pages-project>.pages.dev` in your browser.
 2. On the login screen, switch to the **מנהל** (Admin) tab.
-3. Default password is `1234`. Click **התחברות** (Login).
-4. You're now logged in as admin. **Note:** the *Change admin password* button in Settings is **disabled until you verify a Google account for password recovery** (Step 8.5).
+3. The bootstrap password is `1234`. Click **התחברות** (Login).
+4. You are taken to a **set password** screen. Choose a real admin password now; the rest of the admin area stays closed until you do, and `1234` stops working once you have. This needs no current password and no Google account, so it works on a fresh deploy without Google OAuth. From then on, changing the password in Settings requires a verified Google recovery account (Step 8.5).
 
 > **Why is identity verification mandatory before changing the password?**
 > If you change the admin password and later forget it, there must be a way to recover. This system uses **Google itself as the recovery channel**: you register a Google account here, and if you ever forget the password, you click "Forgot password?" → "Sign in with Google" → if Google authenticates the same account → you're allowed to set a new password. **No email is ever sent**, so this works on day one without Resend, without a verified domain.
@@ -344,8 +344,10 @@ If you want to upload to a private Drive folder instead of (or in addition to) R
 
 Return to **הגדרות → אבטחה וסיסמאות**:
 
+The first password is set on the screen you land on at first login (Step 8), so there is nothing to do here for a new install. To change it later:
+
 1. Click **שינוי סיסמת מנהל** (Change admin password).
-2. Enter `1234` as the current password and choose a strong new one (at least 4 characters; longer is better).
+2. Enter your current password and choose a strong new one (at least 8 characters with upper and lower case, a digit and a symbol).
 3. Submit.
 
 If you ever forget the new password, use the **שכחת סיסמה?** (Forgot password?) link on the login screen.

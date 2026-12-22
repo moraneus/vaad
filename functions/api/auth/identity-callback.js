@@ -13,6 +13,7 @@ import { uid, clientIP, userAgent } from '../../lib/util.js';
 import { loadSession, createSession, setCookie, readNamedCookie } from '../../lib/session.js';
 import { exchangeAndFetchEmail } from '../../lib/identity-oauth.js';
 import { randomToken, safeEqual } from '../../lib/crypto.js';
+import { isMasterAdmin } from '../../lib/guard.js';
 import { logAudit } from '../../lib/audit.js';
 
 const RESET_TTL_MIN = 30;
@@ -55,9 +56,12 @@ export const onRequestGet = async (ctx) => {
   // (the state row is already consumed), expire it on whatever response follows.
   const gate = { passed: false };
   const res = await respond(ctx, gate);
-  if (gate.passed) setCookie(res, ctx.env, '', 0, ctx.request, 'vaad_oauth_nonce');
+  if (gate.passed) setCookie(res, ctx.env, '', 0, ctx.request, nonceCookieName(ctx.request));
   return res;
 };
+
+// One nonce cookie per flow, keyed by the state value in the callback URL.
+const nonceCookieName = (request) => `vaad_oauth_nonce_${new URL(request.url).searchParams.get('state')}`;
 
 const respond = async (ctx, gate) => {
   // Top-level catch — any unhandled error (DB schema mismatch, OAuth
@@ -102,7 +106,7 @@ async function handleCallback({ request, env }, gate) {
   // Bind the callback to the browser that started the flow. Runs before the
   // token exchange so a forged callback never reaches Google. A missing stored
   // nonce refuses (never undefined === undefined).
-  const cookieNonce = readNamedCookie(request, 'vaad_oauth_nonce');
+  const cookieNonce = readNamedCookie(request, nonceCookieName(request));
   if (!stateRow.nonce || !cookieNonce || !safeEqual(cookieNonce, stateRow.nonce)) {
     await logAudit(db, request, { event: 'identity_oauth_nonce_mismatch', role: 'tenant', userLabel: 'oauth', success: false, meta: { purpose: stateRow.purpose } });
     return html(400, 'הקישור פג תוקף או אינו תקף. התחל את התהליך מחדש מההגדרות.');
@@ -145,8 +149,8 @@ async function handleCallback({ request, env }, gate) {
       return html(200, `הזהות אומתה. ${escapeHtml(email)} שמור כעת ככתובת לאיפוס סיסמה לחשבון הבעלים.`, true);
     }
     if (kind === 'master') {
-      // Master admin: must be admin role AND no apartmentId.
-      if (sess.role !== 'admin' || sess.apartmentId) {
+      // Master admin: must be admin role, no apartmentId, no owner (see isMasterAdmin).
+      if (!isMasterAdmin(sess)) {
         await logAudit(db, request, { event: 'identity_register_denied', role: 'admin', userLabel: 'מנהל', success: false, meta: { purpose, reason: 'scope_master_session_mismatch' } });
         return html(403, 'יש להיכנס כמנהל ראשי לפני אימות הזהות.');
       }

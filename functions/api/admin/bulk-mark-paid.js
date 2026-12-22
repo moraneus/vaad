@@ -11,15 +11,15 @@
 // (with the count + month) instead of N separate `payment_created` rows.
 
 import { json, error, readJSON, pickStr, isISODate, uid } from '../../lib/util.js';
-import { loadSession } from '../../lib/session.js';
+import { requireMasterAdmin } from '../../lib/guard.js';
 import { logAudit } from '../../lib/audit.js';
 
 export const onRequestPost = async ({ request, env }) => {
   const db = env.DB;
-  const sess = await loadSession(db, request, env);
   // Master-admin only — apartment-admins shouldn't be able to fabricate
   // building-wide payment rows.
-  if (!sess || sess.role !== 'admin' || sess.apartmentId) return error('אין הרשאה', 403);
+  const guard = await requireMasterAdmin(env, request); if (guard.error) return guard.error;
+  const sess = guard.sess;
 
   let body; try { body = await readJSON(request); } catch { return error('בקשה לא תקינה'); }
   const year = Number(body.year);

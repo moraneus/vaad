@@ -1,4 +1,5 @@
-// POST /api/owners-reset-password — admin-only
+// POST /api/owners-reset-password — master-admin only (an owner-admin must
+// not be able to replace another owner's password and read the replacement)
 // Body: { ownerId, newPassword? }
 //
 // Resets the owner's password. If newPassword is given (and passes the
@@ -10,13 +11,13 @@
 // be used to ride active sessions.
 
 import { json, error, readJSON, pickStr } from '../lib/util.js';
-import { requireAdmin } from '../lib/guard.js';
+import { requireMasterAdmin } from '../lib/guard.js';
 import { logAudit } from '../lib/audit.js';
 import { generateRandomPassword, hashPassword, validatePassword } from '../lib/crypto.js';
 import { stashPassword } from '../lib/password-stash.js';
 
 export const onRequestPost = async ({ request, env }) => {
-  const r = await requireAdmin(env, request); if (r.error) return r.error;
+  const r = await requireMasterAdmin(env, request); if (r.error) return r.error;
   let body; try { body = await readJSON(request); } catch { return error('בקשה לא תקינה'); }
   const ownerId = pickStr(body.ownerId, 80);
   if (!ownerId) return error('ownerId חסר', 400);

@@ -8,7 +8,7 @@
 //           sessions get role='admin' if the apartment is in apartment_admins.
 
 import { json, error, readJSON, pickStr, clientIP } from '../../lib/util.js';
-import { hashPassword, verifyPassword } from '../../lib/crypto.js';
+import { verifyPassword } from '../../lib/crypto.js';
 import { createSession, setCookie } from '../../lib/session.js';
 import { logAudit, checkRateLimit, recordFailedAttempt, clearAttempts } from '../../lib/audit.js';
 import { admin2FAEnabled, verifyAdmin2FACode } from '../../lib/admin2fa.js';
@@ -56,25 +56,25 @@ async function loginAdmin({ db, env, request, password, totpCode }) {
   const row = await db.prepare('SELECT password_hash AS h, password_salt AS s, iterations AS i FROM admin_auth WHERE id = 1').first();
   if (!row) return error('המערכת אינה מאותחלת', 500);
 
-  // First-time init: if password is the literal "1234" and the hash is sentinel, accept and lock
-  if (row.h === 'NEEDS_INIT') {
+  // First install: admin_auth ships with the 'NEEDS_INIT' sentinel and the
+  // published bootstrap password opens a session. The sentinel is NOT consumed
+  // here: the hash of the bootstrap password is never stored, so the master
+  // admin stays on a default until they set a real one (requireAdmin refuses
+  // the admin surface until then; change-password is the way out).
+  const bootstrap = row.h === 'NEEDS_INIT';
+  if (bootstrap) {
     if (password !== '1234') {
       await recordFailedAttempt(db, request, bucket);
       await logAudit(db, request, { event: 'login_failed', role: 'admin', userLabel: 'מנהל', success: false, meta: { reason: 'init_needed' } });
-      return error('בכניסה הראשונה יש להשתמש בסיסמה הזמנית 1234. לאחר הכניסה — שנו אותה מיד בהגדרות.', 401);
+      return error('סיסמת מנהל שגויה. בהתקנה חדשה יש להשתמש בסיסמה הראשונית המתועדת במדריך ההתקנה.', 401);
     }
-    // Set the actual hash for "1234" so future logins work normally
-    const h = await hashPassword('1234', Number(env.PBKDF2_ITERATIONS || 100000));
-    await db.prepare('UPDATE admin_auth SET password_hash = ?, password_salt = ?, iterations = ?, updated_at = datetime(\'now\') WHERE id = 1')
-      .bind(h.hash, h.salt, h.iterations).run();
-  }
-
-  const stored = await db.prepare('SELECT password_hash AS h, password_salt AS s, iterations AS i FROM admin_auth WHERE id = 1').first();
-  const ok = await verifyPassword(password, stored.h, stored.s, stored.i);
-  if (!ok) {
-    await recordFailedAttempt(db, request, bucket);
-    await logAudit(db, request, { event: 'login_failed', role: 'admin', userLabel: 'מנהל', success: false });
-    return error('סיסמת מנהל שגויה', 401);
+  } else {
+    const ok = await verifyPassword(password, row.h, row.s, row.i);
+    if (!ok) {
+      await recordFailedAttempt(db, request, bucket);
+      await logAudit(db, request, { event: 'login_failed', role: 'admin', userLabel: 'מנהל', success: false });
+      return error('סיסמת מנהל שגויה', 401);
+    }
   }
 
   // 2FA gate: if enabled, the password alone is not enough — the client must
@@ -96,7 +96,7 @@ async function loginAdmin({ db, env, request, password, totpCode }) {
   const session = await createSession(db, { role: 'admin', userLabel: 'מנהל' }, env, request);
   await logAudit(db, request, { event: 'login', role: 'admin', userLabel: 'מנהל', success: true });
 
-  const res = json({ ok: true, role: 'admin', userLabel: 'מנהל', expiresAt: session.expiresAt });
+  const res = json({ ok: true, role: 'admin', userLabel: 'מנהל', expiresAt: session.expiresAt, ...(bootstrap ? { mustSetPassword: true } : {}) });
   setCookie(res, env, session.token, 60 * 60 * Number(env.SESSION_TTL_HOURS || 12), request);
   return res;
 }

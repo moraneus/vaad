@@ -1,5 +1,6 @@
 // Internationalization — English + Hebrew. RTL/LTR aware.
 // Persisted in localStorage. Falls back to Hebrew (he) for missing keys.
+import { fmtDateLogic } from './date-format.js';
 
 const dicts = {
   he: {
@@ -165,6 +166,7 @@ const dicts = {
     'login.hero.text': 'מערכת לניהול הכנסות, הוצאות, חובות ודוחות חודשיים ושנתיים. הכל בצורה ברורה, נגישה ומסודרת — לכל דיירי הבניין.',
     'login.passwordRequired': 'יש להזין סיסמה',
     'login.passwordsDontMatch': 'הסיסמאות אינן תואמות',
+    'login.setInitialAdminPassword': 'הגדרת סיסמת מנהל: כדי להמשיך, בחרו סיסמה חדשה (לפחות 8 תווים, אות גדולה, אות קטנה, ספרה וסימול).',
     'login.passwordTooShort': 'הסיסמה חייבת לכלול 4 תווים לפחות',
     'login.selectAptFirst': 'יש לבחור דירה',
 
@@ -1800,6 +1802,7 @@ const dicts = {
     'login.hero.text': 'Manage income, expenses, debts and reports. Clear, accessible and organized — for every resident in the building.',
     'login.passwordRequired': 'Please enter a password',
     'login.passwordsDontMatch': 'Passwords do not match',
+    'login.setInitialAdminPassword': 'Set the admin password: to continue, choose a new one (at least 8 characters, with upper and lower case, a digit and a symbol).',
     'login.passwordTooShort': 'Password must be at least 4 characters',
     'login.selectAptFirst': 'Please choose an apartment',
 
@@ -3347,11 +3350,7 @@ export function fmtNumber(n) {
 }
 
 export function fmtDate(iso) {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '—';
-  const locale = currentLang === 'he' ? 'he-IL' : 'en-GB';
-  return d.toLocaleDateString(locale, { year: 'numeric', month: '2-digit', day: '2-digit' });
+  return fmtDateLogic(iso, currentLang);
 }
 
 export function fmtDateTime(iso) {

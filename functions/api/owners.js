@@ -4,7 +4,7 @@
 // DELETE /api/owners?id=... — delete (admin) — only when no apartments are linked
 
 import { json, error, readJSON, pickStr, uid } from '../lib/util.js';
-import { requireRead, requireAdmin } from '../lib/guard.js';
+import { requireRead, requireAdmin, requireMasterAdmin } from '../lib/guard.js';
 import { logAudit } from '../lib/audit.js';
 import { generateRandomPassword, hashPassword, validatePassword } from '../lib/crypto.js';
 import { stashPassword } from '../lib/password-stash.js';
@@ -155,7 +155,7 @@ export const onRequestPut = async ({ request, env }) => {
 };
 
 export const onRequestDelete = async ({ request, env }) => {
-  const r = await requireAdmin(env, request); if (r.error) return r.error;
+  const r = await requireMasterAdmin(env, request); if (r.error) return r.error;
   const id = new URL(request.url).searchParams.get('id');
   if (!id) return error('id חסר', 400);
   // Refuse deletion if the owner still holds apartments — admin must reassign first.
@@ -163,6 +163,9 @@ export const onRequestDelete = async ({ request, env }) => {
   if ((used?.n || 0) > 0) {
     return error('לא ניתן למחוק בעלים שיש בבעלותו דירות. העבר את הדירות לבעלים אחר ונסה שוב.', 409);
   }
+  // Kill the owner's sessions first: session_owner cascades away with the
+  // owner, which would leave a stored role='admin' session with ownerId null.
+  await env.DB.prepare('DELETE FROM sessions WHERE id IN (SELECT session_id FROM session_owner WHERE owner_id = ?)').bind(id).run();
   await env.DB.prepare('DELETE FROM owners WHERE id = ?').bind(id).run();
   await logAudit(env.DB, request, { event: 'owner_deleted', role: 'admin', userLabel: 'מנהל', meta: { id }, success: true });
   return json({ ok: true });

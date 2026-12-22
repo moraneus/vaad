@@ -4,6 +4,7 @@
 import { json } from '../../lib/util.js';
 import { loadSession } from '../../lib/session.js';
 import { emailEnabled } from '../../lib/email.js';
+import { mustSetAdminPassword } from '../../lib/guard.js';
 
 export const onRequestGet = async ({ request, env }) => {
   const sess = await loadSession(env.DB, request, env);
@@ -15,6 +16,10 @@ export const onRequestGet = async ({ request, env }) => {
   if (!sess) {
     return json({ loggedIn: false, emailEnabled: emailIntegrationEnabled });
   }
+  // The master admin signed in with the bootstrap password has no real one
+  // yet; the shell routes to a set-password screen instead of a dashboard
+  // whose every call would 403.
+  const mustSetPassword = mustSetAdminPassword(sess);
   return json({
     loggedIn: true,
     role: sess.role,
@@ -24,5 +29,6 @@ export const onRequestGet = async ({ request, env }) => {
     userLabel: sess.userLabel,
     expiresAt: sess.expiresAt,
     emailEnabled: emailIntegrationEnabled,
+    ...(mustSetPassword ? { mustSetPassword: true } : {}),
   });
 };

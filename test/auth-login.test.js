@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { onRequestPost } from '../functions/api/auth/login.js';
+import { sessionCanActForApartment } from '../functions/lib/guard.js';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -72,14 +73,18 @@ test('an apartment in apartment_admins is refused on the same terms', async () =
 
 test('refusals record a failed attempt against the rate-limit bucket', async () => {
   const { db } = await call({ mode: 'tenant', apartmentId: 'apt-1', userKind: 'tenant' });
-  assert.ok(db.statements.some((x) => /INSERT INTO login_attempts/i.test(x.sql)), 'tenant refusal counted');
+  const ins = db.statements.find((x) => /INSERT INTO login_attempts/i.test(x.sql));
+  assert.ok(ins, 'tenant refusal counted');
+  assert.ok(ins.params.includes('tenant:apt-1'), `bucket is tenant:apt-1, got ${JSON.stringify(ins.params)}`);
 });
 
 test('mode owner with no password is refused with reason, and counted', async () => {
   const { db, res } = await call({ mode: 'owner', ownerId: 'own-1', password: 'x' });
   assert.equal(res.status, 401);
   assert.equal((await res.json()).reason, 'no_initial_password');
-  assert.ok(db.statements.some((x) => /INSERT INTO login_attempts/i.test(x.sql)), 'owner refusal counted');
+  const ins = db.statements.find((x) => /INSERT INTO login_attempts/i.test(x.sql));
+  assert.ok(ins, 'owner refusal counted');
+  assert.ok(ins.params.includes('owner:own-1'), `bucket is owner:own-1, got ${JSON.stringify(ins.params)}`);
 });
 
 // ---- public list endpoints must not reveal which credentials are unset ----
@@ -203,14 +208,14 @@ test('a callback with no nonce cookie is refused', async () => {
 });
 
 test('a callback whose nonce does not match the stored one is refused', async () => {
-  const { res } = await callback({ cookie: 'vaad_oauth_nonce=wrong', stored: 'right' });
+  const { res } = await callback({ cookie: 'vaad_oauth_nonce_id-abc=wrong', stored: 'right' });
   assert.equal(res.status, 400);
 });
 
 test('a state row with no stored nonce refuses even when the cookie is absent', async () => {
   const { res } = await callback({ cookie: '', stored: null });
   assert.equal(res.status, 400);
-  const { res: res2 } = await callback({ cookie: 'vaad_oauth_nonce=anything', stored: null });
+  const { res: res2 } = await callback({ cookie: 'vaad_oauth_nonce_id-abc=anything', stored: null });
   assert.equal(res2.status, 400);
 });
 
@@ -218,19 +223,28 @@ test('a matching nonce passes the gate and proceeds to the token exchange', asyn
   // 500 (not 400) proves the nonce gate was passed: the failure is the
   // network-dependent exchange beyond it, which is as far as we can get here.
   // Do not "fix" this into a 200.
-  const { res } = await callback({ cookie: 'vaad_oauth_nonce=right', stored: 'right' });
+  const { res } = await callback({ cookie: 'vaad_oauth_nonce_id-abc=right', stored: 'right' });
   assert.equal(res.status, 500);
 });
 
 test('the nonce cookie is expired once the gate passes, and not on refusal', async () => {
-  const ok = await callback({ cookie: 'vaad_oauth_nonce=right', stored: 'right' });
-  assert.match(ok.res.headers.get('set-cookie') || '', /vaad_oauth_nonce=;.*Max-Age=0/);
-  const bad = await callback({ cookie: 'vaad_oauth_nonce=wrong', stored: 'right' });
+  const ok = await callback({ cookie: 'vaad_oauth_nonce_id-abc=right', stored: 'right' });
+  assert.match(ok.res.headers.get('set-cookie') || '', /vaad_oauth_nonce_id-abc=;.*Max-Age=0/);
+  const bad = await callback({ cookie: 'vaad_oauth_nonce_id-abc=wrong', stored: 'right' });
   assert.equal(bad.res.headers.get('set-cookie'), null);
 });
 
+test('parallel flows keep separate nonce cookies; a cookie for another state does not satisfy this one', async () => {
+  const both = 'vaad_oauth_nonce_id-other=zzz; vaad_oauth_nonce_id-abc=right';
+  const ok = await callback({ cookie: both, stored: 'right' });
+  assert.equal(ok.res.status, 500, 'own cookie found beside a sibling flow\'s');
+  assert.match(ok.res.headers.get('set-cookie') || '', /vaad_oauth_nonce_id-abc=;.*Max-Age=0/, 'only this flow\'s cookie is cleared');
+  const wrong = await callback({ cookie: 'vaad_oauth_nonce_id-other=right', stored: 'right' });
+  assert.equal(wrong.res.status, 400);
+});
+
 test('replaying a consumed state is refused even with the right nonce', async () => {
-  const { res } = await callback({ cookie: 'vaad_oauth_nonce=right', rowExists: false });
+  const { res } = await callback({ cookie: 'vaad_oauth_nonce_id-abc=right', rowExists: false });
   assert.equal(res.status, 400);
 });
 
@@ -255,7 +269,7 @@ for (const f of ['oauth-login-init.js', 'identity-init.js']) {
     const slice = src.slice(start, end);
     assert.match(slice, /randomToken\(32\)/);
     assert.match(slice, /INSERT INTO identity_oauth_state \([^)]*nonce/);
-    assert.match(slice, /vaad_oauth_nonce/);
+    assert.match(slice, /vaad_oauth_nonce_\$\{state\}/, 'cookie is keyed by state');
   });
 }
 
@@ -451,4 +465,628 @@ test('GET /api/auth/me without a session does not leak adminUsesDefault', async 
   const body = await res.json();
   assert.equal(body.loggedIn, false);
   assert.equal('adminUsesDefault' in body, false);
+});
+
+// ---- task 8: one master-admin predicate ----
+import { requireMasterAdmin, isMasterAdmin } from '../functions/lib/guard.js';
+import { createSession } from '../functions/lib/session.js';
+import { readdirSync, statSync } from 'node:fs';
+import { onRequestPost as wipePost } from '../functions/api/admin/reset.js';
+import { onRequestGet as revealGet } from '../functions/api/admin/reveal-password.js';
+import { onRequestPost as bulkResetPost } from '../functions/api/admin/bulk-reset-passwords.js';
+import { onRequestPost as bulkPaidPost } from '../functions/api/admin/bulk-mark-paid.js';
+import { onRequestGet as exportGet } from '../functions/api/admin/export-documents.js';
+import { onRequestPost as resetAptPost } from '../functions/api/auth/reset-apartment.js';
+import { onRequestPost as changePwPost } from '../functions/api/auth/change-password.js';
+import { onRequestDelete as ownerDelete } from '../functions/api/owners.js';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const SECRET = 'test-secret';
+
+// A DB whose session lookup returns `row` exactly as loadSession's SELECT
+// would shape it. The cookie is minted by the real createSession, and the row
+// is read back by the real loadSession, so nothing about the session is faked
+// except the stored column values.
+function sessionDB(row, extra = {}) {
+  const statements = [];
+  const db = {
+    statements,
+    prepare(sql) {
+      const entry = { sql, params: [] };
+      statements.push(entry);
+      return {
+        bind(...p) { entry.params = p; return this; },
+        async run() { return { success: true, meta: {} }; },
+        async first() {
+          if (/FROM sessions s/i.test(sql)) return row && { id: 's-1', expiresAt: new Date(Date.now() + 3600e3).toISOString(), ...row };
+          if (extra.first) return extra.first(sql);
+          return null;
+        },
+        async all() { return { results: extra.all ? extra.all(sql) : [] }; },
+      };
+    },
+  };
+  return db;
+}
+async function asSession(row, { url = 'https://x.test/api/x', method = 'GET', body, extra } = {}) {
+  const db = sessionDB(row, extra);
+  const env = { DB: db, SESSION_SECRET: SECRET };
+  const minted = await createSession(sessionDB(null), { role: 'admin', userLabel: 'x' }, env, new Request(url));
+  const request = new Request(url, {
+    method,
+    headers: { cookie: `vaad_session=${minted.token}`, 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { db, env, request };
+}
+
+// The shapes loadSession really yields (see session.js and login.js:223).
+const MASTER = { role: 'admin', apartmentId: null, userLabel: 'מנהל', userKind: 'tenant', ownerId: null };
+const OWNER_ADMIN = { role: 'admin', apartmentId: null, userLabel: 'owner', userKind: 'owner', ownerId: 'own-1' };
+const ORPHAN = { role: 'admin', apartmentId: null, userLabel: 'owner', userKind: 'owner', ownerId: null };
+const APT_ADMIN = { role: 'admin', apartmentId: 'apt-1', userLabel: '1', userKind: 'tenant', ownerId: null };
+const TENANT = { role: 'tenant', apartmentId: 'apt-1', userLabel: '1', userKind: 'tenant', ownerId: null };
+
+test('an owner-admin session is refused by requireMasterAdmin', async () => {
+  const { env, request } = await asSession(OWNER_ADMIN);
+  const r = await requireMasterAdmin(env, request);
+  assert.equal(r.error?.status, 403);
+});
+
+test('an orphaned owner session (ownerId already cascaded away) is still refused', async () => {
+  const { env, request } = await asSession(ORPHAN);
+  const r = await requireMasterAdmin(env, request);
+  assert.equal(r.error?.status, 403, 'userKind must be consulted, not just ownerId');
+});
+
+test('an apartment-admin is refused and the real master admin is admitted', async () => {
+  const a = await asSession(APT_ADMIN);
+  assert.equal((await requireMasterAdmin(a.env, a.request)).error?.status, 403);
+  const m = await asSession(MASTER);
+  const ok = await requireMasterAdmin(m.env, m.request);
+  assert.ok(!ok.error, 'the real master admin must still get through');
+  assert.equal(ok.sess.role, 'admin');
+});
+
+test('requireMasterAdmin: no session is 401, a tenant is 403', async () => {
+  const n = await requireMasterAdmin({ DB: sessionDB(null), SESSION_SECRET: SECRET }, new Request('https://x.test/'));
+  assert.equal(n.error?.status, 401);
+  const t = await asSession(TENANT);
+  assert.equal((await requireMasterAdmin(t.env, t.request)).error?.status, 403);
+});
+
+test('isMasterAdmin agrees with the guard on every shape', () => {
+  assert.equal(isMasterAdmin(MASTER), true);
+  for (const s of [OWNER_ADMIN, ORPHAN, APT_ADMIN, TENANT, null]) assert.equal(isMasterAdmin(s), false);
+});
+
+// Every endpoint, driven through the real loadSession. Refused shapes get 403;
+// the master admin must get PAST the guard (anything but 401/403).
+const ENDPOINTS = [
+  ['admin/reset', wipePost, { method: 'POST', body: { confirm: 'nope' } }],
+  ['admin/reveal-password', revealGet, { method: 'GET' }],
+  ['admin/bulk-reset-passwords', bulkResetPost, { method: 'POST', body: {} }],
+  ['admin/bulk-mark-paid', bulkPaidPost, { method: 'POST', body: {} }],
+  ['admin/export-documents', exportGet, { method: 'GET' }],
+  ['auth/reset-apartment', resetAptPost, { method: 'POST', body: {} }],
+  ['auth/change-password', changePwPost, { method: 'POST', body: { kind: 'admin', newPassword: 'Hunter2!xy' } }],
+];
+for (const [name, handler, opts] of ENDPOINTS) {
+  test(`${name}: owner-admin, orphan and apartment-admin are refused; master admin is let through`, async () => {
+    for (const [label, row] of [['owner-admin', OWNER_ADMIN], ['orphan', ORPHAN], ['apartment-admin', APT_ADMIN]]) {
+      const s = await asSession(row, opts);
+      const res = await handler({ request: s.request, env: s.env });
+      assert.equal(res.status, 403, `${label} must be refused by ${name}`);
+      assert.equal((await res.json()).error, 'אין הרשאה', `${label}: refused by the master-admin guard itself`);
+    }
+    const m = await asSession(MASTER, opts);
+    let status, msg = '';
+    try {
+      const res = await handler({ request: m.request, env: m.env });
+      status = res.status;
+      if (status === 403 || status === 401) msg = (await res.json()).error;
+    } catch { status = 'past-guard-threw'; }
+    // change-password has its own, different 403 (recovery email) after the guard.
+    assert.ok(msg !== 'אין הרשאה' && status !== 401, `master admin must pass the guard of ${name} (got ${status} ${msg})`);
+  });
+}
+
+test('reset.js refuses an owner-admin without touching a single data table', async () => {
+  const s = await asSession(OWNER_ADMIN, { method: 'POST', body: { confirm: 'I-AGREE-TO-WIPE' } });
+  const res = await wipePost({ request: s.request, env: s.env });
+  assert.equal(res.status, 403);
+  assert.ok(!s.db.statements.some((x) => /DELETE FROM (?!sessions)/i.test(x.sql)), 'nothing wiped');
+});
+
+function* walk(dir) {
+  for (const n of readdirSync(dir)) {
+    const p = join(dir, n);
+    if (statSync(p).isDirectory()) yield* walk(p); else if (p.endsWith('.js')) yield p;
+  }
+}
+
+// A line is a hand-rolled master-admin predicate if it compares role to
+// 'admin' AND tests the session's apartmentId bare (not compared to another
+// value), in either order, with or without an `r.` prefix, without also
+// consulting ownerId/userKind or going through the shared helper.
+function handRolled(line) {
+  return /\.role\s*[!=]==\s*'admin'/.test(line)
+    && /\bsess\.apartmentId\b(?!\s*[!=]==)/.test(line)
+    && !/ownerId|userKind|isMasterAdmin|requireMasterAdmin/.test(line);
+}
+
+test('the scanner flags reworded variants and spares legitimate checks', () => {
+  assert.ok(handRolled("if (!sess || sess.role !== 'admin' || sess.apartmentId) return x;"));
+  assert.ok(handRolled("if (r.sess.apartmentId || r.sess.role !== 'admin') return x;"));
+  assert.ok(handRolled("if (sess.apartmentId || !sess || sess.role !== 'admin') return x;"));
+  assert.ok(!handRolled("if (r.sess.role !== 'admin' && r.sess.apartmentId !== apartmentId) {"));
+  assert.ok(!handRolled("(sess.role === 'admin' && !sess.apartmentId && !sess.ownerId) ? 'admin'"));
+});
+
+test('no endpoint, in either tree, hand-rolls the master-admin check any more', () => {
+  for (const tree of ['functions/api', 'demo/functions/api']) {
+    const files = [...walk(join(ROOT, tree))];
+    assert.ok(files.length > 20, `${tree}: scanner found only ${files.length} files; the scan would be vacuous`);
+    assert.ok(files.some((f) => f.endsWith('admin/reveal-password.js')), `${tree}: scan must include a known site`);
+    const hits = files.filter((f) => readFileSync(f, 'utf8').split('\n').some(handRolled));
+    assert.deepEqual(hits, [], `${tree}: these must call requireMasterAdmin / isMasterAdmin instead`);
+  }
+});
+
+import { onRequestPost as ownerResetPwPost } from '../functions/api/owners-reset-password.js';
+
+test('owner password reset is master-admin only: no password written, no session deleted', async () => {
+  const url = 'https://x.test/api/owners-reset-password';
+  const extra = { first: (sql) => (/FROM owners WHERE id/i.test(sql) ? { id: 'own-2', name: 'Other' } : null) };
+  const writes = (db) => db.statements.filter((x) => /UPDATE owners|DELETE FROM sessions|user_password_secrets/i.test(x.sql));
+  for (const row of [OWNER_ADMIN, ORPHAN, APT_ADMIN]) {
+    const s = await asSession(row, { method: 'POST', url, body: { ownerId: 'own-2' }, extra });
+    const res = await ownerResetPwPost({ request: s.request, env: s.env });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).error, 'אין הרשאה', 'refused by the guard, not by something later');
+    assert.deepEqual(writes(s.db), [], 'no password written, no session deleted');
+  }
+  const m = await asSession(MASTER, { method: 'POST', url, body: { ownerId: 'own-2' }, extra });
+  m.env.PBKDF2_ITERATIONS = '1000';
+  m.env.PASSWORD_STASH_KEY = m.env.PASSWORD_STASH_KEY || 'k';
+  const ok = await ownerResetPwPost({ request: m.request, env: m.env });
+  assert.equal(ok.status, 200);
+  assert.ok((await ok.json()).initialPassword);
+  assert.ok(writes(m.db).some((x) => /UPDATE owners/i.test(x.sql)), 'master admin does write');
+});
+
+// Capability-keyed complement to the shape scan above: the gap it cannot see
+// is an endpoint that never hand-rolled anything. Any handler that imports a
+// credential-minting/reading helper must use requireMasterAdmin, so a promoted
+// owner-admin cannot replace or read another principal's password.
+// Exempt, exactly these two: they issue the initial credential for a principal
+// the caller has just created, not a reset/reveal of an existing one.
+const CREDENTIAL_EXEMPT = ['api/owners.js', 'api/apartments.js'];
+const CREDENTIAL_HELPERS = /import\s*\{[^}]*\b(generateRandomPassword|stashPassword|revealPassword)\b[^}]*\}/;
+
+test('every endpoint that resets or reveals a credential uses requireMasterAdmin', () => {
+  for (const tree of ['functions/api', 'demo/functions/api']) {
+    const files = [...walk(join(ROOT, tree))];
+    assert.ok(files.length > 20, `${tree}: scanner found only ${files.length} files; the scan would be vacuous`);
+    const users = files.filter((f) => CREDENTIAL_HELPERS.test(readFileSync(f, 'utf8')));
+    assert.ok(users.length >= 5, `${tree}: only ${users.length} credential-handling files found; the scan would be vacuous`);
+    for (const x of CREDENTIAL_EXEMPT) assert.ok(users.some((f) => f.endsWith(x)), `${tree}: exemption ${x} no longer matches a credential file`);
+    const offenders = users
+      .filter((f) => !CREDENTIAL_EXEMPT.some((x) => f.endsWith(x)))
+      .filter((f) => !/\brequireMasterAdmin\(/.test(readFileSync(f, 'utf8')));
+    assert.deepEqual(offenders, [], `${tree}: these reset/reveal credentials and must call requireMasterAdmin`);
+  }
+});
+
+test('owner DELETE is master-admin only: owner-admin and apartment-admin refused, master succeeds', async () => {
+  const url = 'https://x.test/api/owners?id=own-1';
+  for (const row of [OWNER_ADMIN, ORPHAN, APT_ADMIN]) {
+    const s = await asSession(row, { method: 'DELETE', url });
+    const res = await ownerDelete({ request: s.request, env: s.env });
+    assert.equal(res.status, 403);
+    assert.ok(!s.db.statements.some((x) => /DELETE FROM (owners|sessions)/i.test(x.sql)), 'nothing deleted');
+  }
+  const m = await asSession(MASTER, { method: 'DELETE', url });
+  assert.equal((await ownerDelete({ request: m.request, env: m.env })).status, 200);
+});
+
+test('deleting an owner removes their sessions', async () => {
+  const s = await asSession(MASTER, { method: 'DELETE', url: 'https://x.test/api/owners?id=own-1' });
+  const res = await ownerDelete({ request: s.request, env: s.env });
+  assert.equal(res.status, 200);
+  const del = s.db.statements.find((x) => /DELETE FROM sessions/i.test(x.sql));
+  assert.ok(del, 'orphaned admin sessions must not survive the owner');
+  assert.match(del.sql, /session_owner/i);
+  assert.deepEqual(del.params, ['own-1']);
+  const iSess = s.db.statements.indexOf(del);
+  const iOwner = s.db.statements.findIndex((x) => /DELETE FROM owners/i.test(x.sql));
+  assert.ok(iSess < iOwner, 'sessions must go before the owner row (the cascade would hide them afterwards)');
+});
+
+// ---- task 1: admin bootstrap — a real password before the admin surface opens ----
+import { requireAdmin } from '../functions/lib/guard.js';
+import { hashPassword } from '../functions/lib/crypto.js';
+import { onRequestGet as meGet } from '../functions/api/auth/me.js';
+import { onRequestPost as twoFaInitPost } from '../functions/api/auth/2fa-setup-init.js';
+
+// Stateful fake: admin_auth is a mutable row so a test can log in, change the
+// password and then hit a guarded endpoint against the SAME database.
+function bootDB({ stored = 'NEEDS_INIT', salt = 'NEEDS_INIT', iterations = 1, recoveryEmail = null, session = MASTER } = {}) {
+  const auth = { h: stored, s: salt, i: iterations };
+  const statements = [];
+  return {
+    statements, auth,
+    async batch(stmts) { const out = []; for (const x of stmts) out.push(await x.run()); return out; },
+    prepare(sql) {
+      const entry = { sql, params: [] };
+      statements.push(entry);
+      return {
+        bind(...p) { entry.params = p; return this; },
+        async run() {
+          if (/UPDATE\s+admin_auth\s+SET\s+password_hash/i.test(sql)) {
+            if (/password_hash = 'NEEDS_INIT'/.test(sql) && auth.h !== 'NEEDS_INIT') return { success: true, meta: { changes: 0 } };
+            [auth.h, auth.s, auth.i] = entry.params;
+          }
+          return { success: true, meta: { changes: 1 } };
+        },
+        async first() {
+          if (/FROM sessions s/i.test(sql)) return { id: 's-1', expiresAt: new Date(Date.now() + 3600e3).toISOString(), adminUnset: auth.h === 'NEEDS_INIT' ? 1 : 0, ...session };
+          if (/FROM admin_auth/i.test(sql)) return { h: auth.h, s: auth.s, i: auth.i, password_hash: auth.h };
+          if (/FROM admin_recovery/i.test(sql)) return recoveryEmail ? { email: recoveryEmail } : null;
+          return null;
+        },
+        async all() { return { results: [] }; },
+      };
+    },
+  };
+}
+const adminAuthWrites = (db) => db.statements.filter((s) => /UPDATE\s+admin_auth\s+SET\s+password_hash/i.test(s.sql));
+const BOOT_ENV = (db) => ({ DB: db, SESSION_SECRET: SECRET, PBKDF2_ITERATIONS: '1000' });
+async function cookieFor(db) {
+  const minted = await createSession(sessionDB(null), { role: 'admin', userLabel: 'x' }, BOOT_ENV(db), new Request('https://x.test/'));
+  return `vaad_session=${minted.token}`;
+}
+async function bootLogin(db, password) {
+  return onRequestPost({
+    request: new Request('https://x.test/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'admin', password }) }),
+    env: BOOT_ENV(db),
+  });
+}
+async function bootChange(db, body) {
+  return changePwPost({
+    request: new Request('https://x.test/api/auth/change-password', { method: 'POST', headers: { cookie: await cookieFor(db), 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+    env: BOOT_ENV(db),
+  });
+}
+async function bootGuard(db) {
+  return requireAdmin(BOOT_ENV(db), new Request('https://x.test/', { headers: { cookie: await cookieFor(db) } }));
+}
+
+test('bootstrap login accepts 1234, flags mustSetPassword and does NOT store a hash', async () => {
+  const db = bootDB();
+  const res = await bootLogin(db, '1234');
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).mustSetPassword, true);
+  assert.equal(adminAuthWrites(db).length, 0, 'sentinel must survive');
+  assert.equal(db.auth.h, 'NEEDS_INIT');
+  assert.ok(db.statements.some((s) => /INSERT INTO sessions/i.test(s.sql)), 'a session is created');
+});
+
+test('bootstrap login with a wrong password is 401 and does not name the temporary password', async () => {
+  const res = await bootLogin(bootDB(), 'nope');
+  assert.equal(res.status, 401);
+  assert.ok(!/1234/.test((await res.json()).error));
+  const src = readFileSync(join(ROOT, 'functions/api/auth/login.js'), 'utf8');
+  const i = src.indexOf("'NEEDS_INIT'"), j = src.indexOf('2FA gate', i);
+  assert.ok(i >= 0 && j > i, 'anchors found');
+  assert.ok(!/1234/.test(src.slice(i, j).replace(/password !== '1234'/, '')), 'no 1234 in the refusal text');
+});
+
+test('a normal login with a real password carries no mustSetPassword', async () => {
+  const h = await hashPassword('Real-pass-1!', 1000);
+  const res = await bootLogin(bootDB({ stored: h.hash, salt: h.salt, iterations: h.iterations }), 'Real-pass-1!');
+  assert.equal(res.status, 200);
+  assert.ok(!(await res.json()).mustSetPassword);
+});
+
+test('requireAdmin refuses the master admin while the sentinel stands, with the reason code', async () => {
+  const r = await bootGuard(bootDB());
+  assert.equal(r.error.status, 403);
+  assert.equal((await r.error.json()).reason, 'password_change_required');
+});
+
+test('requireMasterAdmin refuses the same way (reveal-password must not open mid-bootstrap)', async () => {
+  const db = bootDB();
+  const r = await requireMasterAdmin(BOOT_ENV(db), new Request('https://x.test/', { headers: { cookie: await cookieFor(db) } }));
+  assert.equal(r.error.status, 403);
+  assert.equal((await r.error.json()).reason, 'password_change_required');
+});
+
+test('requireAdmin still admits the master admin whose password is real', async () => {
+  const h = await hashPassword('Real-pass-1!', 1000);
+  const r = await bootGuard(bootDB({ stored: h.hash, salt: h.salt, iterations: h.iterations }));
+  assert.ok(!r.error, 'a real admin must not be locked out');
+  assert.equal(r.sess.role, 'admin');
+});
+
+test('the sentinel does not lock out apartment-admins or tenants who authenticated with their own credentials', async () => {
+  const r = await bootGuard(bootDB({ session: APT_ADMIN }));
+  assert.ok(!r.error, 'apartment-admin passes');
+});
+
+test('a real endpoint that uses requireAdmin answers 403 password_change_required mid-bootstrap', async () => {
+  const db = bootDB();
+  const res = await twoFaInitPost({
+    request: new Request('https://x.test/api/auth/2fa-setup-init', { method: 'POST', headers: { cookie: await cookieFor(db), 'content-type': 'application/json' }, body: '{}' }),
+    env: BOOT_ENV(db),
+  });
+  assert.equal(res.status, 403);
+  assert.equal((await res.json()).reason, 'password_change_required');
+});
+
+test('change-password sets the first admin password with no currentPassword and no Google recovery', async () => {
+  const db = bootDB({ recoveryEmail: null });
+  const res = await bootChange(db, { kind: 'admin', newPassword: 'Hunter2!x' });
+  assert.equal(res.status, 200);
+  assert.equal(adminAuthWrites(db).length, 1, 'the real hash is written');
+  assert.notEqual(db.auth.h, 'NEEDS_INIT');
+});
+
+test('full bootstrap: 1234 login -> blocked -> set password -> admin surface opens -> login with new password', async () => {
+  const db = bootDB();
+  assert.equal((await bootLogin(db, '1234')).status, 200);
+  assert.equal((await bootGuard(db)).error.status, 403);
+  assert.equal((await bootChange(db, { kind: 'admin', newPassword: 'Hunter2!x' })).status, 200);
+  assert.ok(!(await bootGuard(db)).error, 'guard opens after the change');
+  const again = await bootLogin(db, 'Hunter2!x');
+  assert.equal(again.status, 200);
+  assert.ok(!(await again.json()).mustSetPassword);
+  assert.equal((await bootLogin(db, '1234')).status, 401, '1234 no longer works');
+});
+
+test('bootstrap change still enforces the password policy', async () => {
+  const db = bootDB();
+  assert.equal((await bootChange(db, { kind: 'admin', newPassword: 'weak' })).status, 400);
+  assert.equal(adminAuthWrites(db).length, 0);
+});
+
+test('bootstrap bypass is for the master admin only: an owner-admin cannot set it', async () => {
+  const db = bootDB({ session: OWNER_ADMIN });
+  const res = await bootChange(db, { kind: 'admin', newPassword: 'Hunter2!x' });
+  assert.equal(res.status, 403);
+  assert.equal(adminAuthWrites(db).length, 0);
+});
+
+test('the Google-recovery gate still applies once a real password exists', async () => {
+  const h = await hashPassword('Real-pass-1!', 1000);
+  const db = bootDB({ stored: h.hash, salt: h.salt, iterations: h.iterations, recoveryEmail: null });
+  const res = await bootChange(db, { kind: 'admin', currentPassword: 'Real-pass-1!', newPassword: 'Hunter2!x' });
+  assert.equal(res.status, 403);
+  assert.equal((await res.json()).requiresIdentityVerification, true);
+  assert.equal(adminAuthWrites(db).length, 0);
+});
+
+test('with a real password and a recovery email, currentPassword is still required and checked', async () => {
+  const h = await hashPassword('Real-pass-1!', 1000);
+  const mk = () => bootDB({ stored: h.hash, salt: h.salt, iterations: h.iterations, recoveryEmail: 'a@b.c' });
+  const bad = mk();
+  assert.equal((await bootChange(bad, { kind: 'admin', currentPassword: 'wrong', newPassword: 'Hunter2!x' })).status, 401);
+  assert.equal(adminAuthWrites(bad).length, 0);
+  const none = mk();
+  assert.equal((await bootChange(none, { kind: 'admin', newPassword: 'Hunter2!x' })).status, 401);
+  const good = mk();
+  assert.equal((await bootChange(good, { kind: 'admin', currentPassword: 'Real-pass-1!', newPassword: 'Hunter2!x' })).status, 200);
+});
+
+async function bootMe(db, authed = true) {
+  const headers = authed ? { cookie: await cookieFor(db) } : {};
+  return (await meGet({ request: new Request('https://x.test/api/auth/me', { headers }), env: BOOT_ENV(db) })).json();
+}
+test('GET /api/auth/me reports mustSetPassword for the master admin while the sentinel stands', async () => {
+  assert.equal((await bootMe(bootDB())).mustSetPassword, true);
+});
+test('GET /api/auth/me does not flag a real-password admin, an apartment-admin, or an anonymous caller', async () => {
+  const h = await hashPassword('Real-pass-1!', 1000);
+  assert.ok(!(await bootMe(bootDB({ stored: h.hash, salt: h.salt, iterations: h.iterations }))).mustSetPassword);
+  assert.ok(!(await bootMe(bootDB({ session: APT_ADMIN }))).mustSetPassword);
+  const anon = await bootMe(bootDB(), false);
+  assert.equal(anon.loggedIn, false);
+  assert.equal('mustSetPassword' in anon, false);
+});
+
+// ---- task 1 fix round: real SQL against the real schema (node:sqlite) ----
+import { DatabaseSync } from 'node:sqlite';
+
+// schema.sql cannot initialise a fresh DB in one pass (it reads a table before
+// creating it), so apply it statement by statement over a few passes, skipping
+// what fails, until nothing more applies. Every table these tests touch comes
+// from the real file.
+function realDB() {
+  const sqlite = new DatabaseSync(':memory:');
+  let pending = readFileSync(join(ROOT, 'schema.sql'), 'utf8')
+    .replace(/^\s*--.*$/gm, '').split(/;\s*(?:\n|$)/).map((x) => x.trim()).filter(Boolean);
+  for (let pass = 0; pass < 6 && pending.length; pass++) {
+    pending = pending.filter((stmt) => { try { sqlite.exec(stmt); return false; } catch { return true; } });
+  }
+  const db = {
+    sqlite,
+    async batch(stmts) {
+      sqlite.exec('BEGIN');
+      try { const out = []; for (const x of stmts) out.push(await x.run()); sqlite.exec('COMMIT'); return out; }
+      catch (e) { sqlite.exec('ROLLBACK'); throw e; }
+    },
+    prepare(sql) {
+      let params = [];
+      return {
+        bind(...p) { params = p; return this; },
+        async run() { const r = sqlite.prepare(sql).run(...params); return { success: true, meta: { changes: r.changes } }; },
+        async first() { return sqlite.prepare(sql).get(...params) ?? null; },
+        async all() { return { results: sqlite.prepare(sql).all(...params) }; },
+      };
+    },
+  };
+  return db;
+}
+const sessionIds = (db) => db.sqlite.prepare('SELECT id FROM sessions ORDER BY id').all().map((r) => r.id);
+async function realLogin(db, password = '1234') {
+  const res = await bootLogin(db, password);
+  const cookie = res.headers.get('set-cookie').split(';')[0];
+  return { res, cookie };
+}
+const realChange = (db, cookie, body) => changePwPost({
+  request: new Request('https://x.test/api/auth/change-password', { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  env: BOOT_ENV(db),
+});
+function seedSentinel(db) {
+  db.sqlite.exec("INSERT OR REPLACE INTO admin_auth (id, password_hash, password_salt, iterations) VALUES (1, 'NEEDS_INIT', 'NEEDS_INIT', 1)");
+}
+
+test('real SQL: loadSession reports adminUnset=1 on the sentinel and 0 once a real hash is stored', async () => {
+  const db = realDB(); seedSentinel(db);
+  const { cookie } = await realLogin(db);
+  const read = () => meGet({ request: new Request('https://x.test/api/auth/me', { headers: { cookie } }), env: BOOT_ENV(db) }).then((r) => r.json());
+  assert.equal((await read()).mustSetPassword, true);
+  db.sqlite.exec("UPDATE admin_auth SET password_hash = 'real'");
+  assert.ok(!(await read()).mustSetPassword);
+});
+
+test('setting the first password evicts every other master-admin session, and only those', async () => {
+  const db = realDB(); seedSentinel(db);
+  const mine = await realLogin(db);
+  const attacker = await realLogin(db);
+  // Sessions that must survive: a tenant, an apartment-admin row, an owner session.
+  db.sqlite.exec(`
+    INSERT INTO sessions (id, role, apartment_id, user_label, expires_at) VALUES
+      ('keep-tenant', 'tenant', 'apt-1', '1', '2999-01-01'),
+      ('keep-aptadmin', 'admin', 'apt-1', '1', '2999-01-01'),
+      ('keep-owner', 'admin', NULL, 'o', '2999-01-01');
+    INSERT INTO owners (id, name) VALUES ('own-1', 'O');
+    INSERT INTO session_owner (session_id, owner_id) VALUES ('keep-owner', 'own-1');`);
+  assert.equal((await realChange(db, mine.cookie, { kind: 'admin', newPassword: 'Hunter2!x' })).status, 200);
+  const ids = sessionIds(db);
+  assert.equal(ids.length, 4, `kept: ${ids}`);
+  for (const k of ['keep-tenant', 'keep-aptadmin', 'keep-owner']) assert.ok(ids.includes(k), k);
+  // The attacker's cookie no longer resolves to a session at all.
+  const after = await meGet({ request: new Request('https://x.test/api/auth/me', { headers: { cookie: attacker.cookie } }), env: BOOT_ENV(db) });
+  assert.equal((await after.json()).loggedIn, false);
+  const mineAfter = await meGet({ request: new Request('https://x.test/api/auth/me', { headers: { cookie: mine.cookie } }), env: BOOT_ENV(db) });
+  assert.equal((await mineAfter.json()).loggedIn, true, 'the session that set the password survives');
+});
+
+test('setting the first password clears a recovery address registered during the window', async () => {
+  const db = realDB(); seedSentinel(db);
+  db.sqlite.exec("INSERT OR REPLACE INTO admin_recovery (id, email, verified_at) VALUES (1, 'attacker@x.test', datetime('now'))");
+  const { cookie } = await realLogin(db);
+  assert.equal((await realChange(db, cookie, { kind: 'admin', newPassword: 'Hunter2!x' })).status, 200);
+  const r = db.sqlite.prepare('SELECT email, verified_at FROM admin_recovery WHERE id = 1').get();
+  assert.ok(!r?.email && !r?.verified_at, 'recovery address cleared');
+});
+
+test('a later, non-bootstrap change keeps the registered recovery address and other sessions', async () => {
+  const db = realDB();
+  const h = await hashPassword('Real-pass-1!', 1000);
+  db.sqlite.prepare("INSERT OR REPLACE INTO admin_auth (id, password_hash, password_salt, iterations) VALUES (1, ?, ?, ?)").run(h.hash, h.salt, h.iterations);
+  db.sqlite.exec("INSERT OR REPLACE INTO admin_recovery (id, email, verified_at) VALUES (1, 'me@x.test', datetime('now'))");
+  const a = await realLogin(db, 'Real-pass-1!');
+  const b = await realLogin(db, 'Real-pass-1!');
+  const res = await realChange(db, a.cookie, { kind: 'admin', currentPassword: 'Real-pass-1!', newPassword: 'Hunter2!x' });
+  assert.equal(res.status, 200);
+  assert.equal(db.sqlite.prepare('SELECT email FROM admin_recovery WHERE id = 1').get().email, 'me@x.test');
+  assert.equal(sessionIds(db).length, 2, 'ordinary changes do not log other sessions out');
+  void b;
+});
+
+// Fake D1 that really evaluates the link lookup against the given pairs, so a
+// helper that ignored the owner/apartment binding would fail the negative cases.
+function linkDB(pairs) {
+  return {
+    prepare(sql) {
+      return {
+        bind(...p) { this.p = p; return this; },
+        async first() {
+          if (!/apartment_owner_link/i.test(sql)) return null;
+          const [a, o] = /apartment_id\s*=\s*\?\s+AND\s+owner_id/i.test(sql) ? this.p : [this.p[1], this.p[0]];
+          return pairs.some(([own, apt]) => own === o && apt === a) ? { 1: 1 } : null;
+        },
+      };
+    },
+  };
+}
+const ownerSess = (id) => ({ role: 'tenant', apartmentId: null, ownerId: id });
+
+test('an owner can act for an apartment they own', async () => {
+  assert.equal(await sessionCanActForApartment(linkDB([['own-1', 'apt-1']]), ownerSess('own-1'), 'apt-1'), true);
+});
+
+test('an owner holding two apartments reaches both and not a third', async () => {
+  const db = linkDB([['own-1', 'apt-1'], ['own-1', 'apt-2'], ['own-2', 'apt-3']]);
+  const sess = ownerSess('own-1');
+  assert.equal(await sessionCanActForApartment(db, sess, 'apt-1'), true);
+  assert.equal(await sessionCanActForApartment(db, sess, 'apt-2'), true);
+  assert.equal(await sessionCanActForApartment(db, sess, 'apt-3'), false, 'apartment held by another owner');
+  assert.equal(await sessionCanActForApartment(db, sess, 'apt-9'), false, 'unlinked apartment');
+});
+
+test('a tenant session is limited to its own apartment, and admin to all', async () => {
+  const db = linkDB([['own-9', 'apt-9']]);
+  assert.equal(await sessionCanActForApartment(db, { role: 'tenant', apartmentId: 'apt-1' }, 'apt-1'), true);
+  assert.equal(await sessionCanActForApartment(db, { role: 'tenant', apartmentId: 'apt-1' }, 'apt-2'), false);
+  assert.equal(await sessionCanActForApartment(db, { role: 'tenant', apartmentId: null }, 'apt-9'), false);
+  assert.equal(await sessionCanActForApartment(db, { role: 'admin', apartmentId: null }, 'apt-7'), true);
+  assert.equal(await sessionCanActForApartment(db, null, 'apt-1'), false);
+});
+
+test('a reset token and OAuth state minted during the bootstrap window are dead after the change', async () => {
+  const db = realDB(); seedSentinel(db);
+  db.sqlite.exec(`
+    INSERT INTO password_reset_tokens (id, type, token_hash, expires_at) VALUES ('t1', 'admin', 'hash-1', '2999-01-01');
+    INSERT INTO identity_oauth_state (state, purpose, scope) VALUES ('st-master', 'reset', 'master'), ('st-login', 'login', 'login');`);
+  const { cookie } = await realLogin(db);
+  assert.equal((await realChange(db, cookie, { kind: 'admin', newPassword: 'Hunter2!x' })).status, 200);
+  assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM password_reset_tokens').get().n, 0, 'token gone');
+  assert.deepEqual(db.sqlite.prepare('SELECT state FROM identity_oauth_state').all().map((r) => r.state), ['st-login'], 'only master-scope state cleared');
+  // And the redemption path itself refuses the old token.
+  const { onRequestPost: resetPost } = await import('../functions/api/auth/reset-password.js');
+  const res = await resetPost({
+    request: new Request('https://x.test/api/auth/reset-password', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: 'whatever', newPassword: 'Evil-pass-1!' }) }),
+    env: BOOT_ENV(db),
+  });
+  assert.ok(res.status >= 400, 'old token cannot be redeemed');
+  assert.notEqual(db.sqlite.prepare('SELECT password_hash AS h FROM admin_auth').get().h, 'x');
+});
+
+test('a bootstrap change that loses the compare-and-swap is 409 and runs no cleanup', async () => {
+  const db = realDB(); seedSentinel(db);
+  const winner = await realLogin(db);
+  const loser = await realLogin(db);
+  db.sqlite.exec("INSERT OR REPLACE INTO admin_recovery (id, email) VALUES (1, 'x@y.z')");
+  // The loser read the sentinel, then the winner commits first.
+  const real = db.prepare.bind(db);
+  let injected = false;
+  db.prepare = (sql) => {
+    const st = real(sql);
+    if (!injected && /SELECT password_hash AS h, password_salt AS s, iterations AS i FROM admin_auth/.test(sql)) {
+      const first = st.first.bind(st);
+      st.first = async () => { const r = await first(); injected = true; db.sqlite.exec("UPDATE admin_auth SET password_hash = 'winner'"); return r; };
+    }
+    return st;
+  };
+  const res = await realChange(db, loser.cookie, { kind: 'admin', newPassword: 'Hunter2!x' });
+  assert.equal(res.status, 409);
+  assert.equal(db.sqlite.prepare('SELECT password_hash AS h FROM admin_auth').get().h, 'winner', 'the winner is not overwritten');
+  assert.equal(db.sqlite.prepare('SELECT email FROM admin_recovery WHERE id = 1').get().email, 'x@y.z', 'no cleanup ran');
+  assert.ok(sessionIds(db).length >= 2, 'no sessions evicted by the loser');
+  void winner;
+});
+
+test('the bootstrap writes are one atomic batch: a failing statement rolls all of them back', async () => {
+  const db = realDB(); seedSentinel(db);
+  const a = await realLogin(db); const b = await realLogin(db);
+  db.sqlite.exec("INSERT OR REPLACE INTO admin_recovery (id, email) VALUES (1, 'x@y.z')");
+  db.sqlite.exec("CREATE TRIGGER boom BEFORE UPDATE ON admin_auth BEGIN SELECT RAISE(ABORT, 'boom'); END");
+  await assert.rejects(() => realChange(db, a.cookie, { kind: 'admin', newPassword: 'Hunter2!x' }));
+  assert.equal(db.sqlite.prepare('SELECT password_hash AS h FROM admin_auth').get().h, 'NEEDS_INIT');
+  assert.equal(db.sqlite.prepare('SELECT email FROM admin_recovery WHERE id = 1').get().email, 'x@y.z', 'recovery clear rolled back');
+  assert.equal(sessionIds(db).length, 2, 'eviction rolled back');
+  void b;
 });

@@ -4,6 +4,7 @@ import { refreshSession, refreshAll, getSession, getCache, subscribe, api } from
 import { renderShell, attachShellHandlers, toast, maybeShowLoginRemindersModal } from './ui.js';
 import { t } from './i18n.js';
 import { renderLogin } from './views/login.js';
+import { renderSetPassword } from './views/set-password.js';
 import { renderDashboard } from './views/dashboard.js';
 import { renderApartments } from './views/apartments.js';
 import { renderOwners } from './views/owners.js';
@@ -66,8 +67,15 @@ async function renderApp() {
       const initial = routeFromHash(location.hash) || 'dashboard';
       navigate(initial in ROUTES ? initial : 'dashboard');
       // Show reminders modal after a fresh login as well.
-      maybeShowLoginRemindersModal(navigate);
+      if (!getSession().mustSetPassword) maybeShowLoginRemindersModal(navigate);
     });
+    return;
+  }
+  // Signed in with the bootstrap password: the admin surface refuses until a
+  // real one is set, so show only that. Driven by the session flag, not by
+  // catching the 403s the shell would otherwise fan out.
+  if (session.mustSetPassword) {
+    renderSetPassword(() => navigate(currentRoute));
     return;
   }
   const root = document.getElementById('app');

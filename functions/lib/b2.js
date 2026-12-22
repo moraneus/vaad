@@ -18,25 +18,68 @@ import { decryptString } from './crypto.js';
 
 const ensureSecret = (env) => env.SESSION_SECRET || 'dev-only-secret-change-me-in-production-please-1234567890';
 
-// Load + decrypt the B2 credentials. Returns null when nothing is stored
-// or when the ciphertext can't be decrypted (e.g., SESSION_SECRET rotated).
-async function loadConfig(env) {
-  if (!env?.DB) return null;
+// Decrypting the credentials means deriving an AES key from SESSION_SECRET
+// via PBKDF2 at 100,000 iterations — about 12 ms, twice per call. One
+// document download is fine; the bulk export calls this once per document,
+// where uncached it is roughly a second of CPU per 40-document chunk, enough
+// to exhaust the request's CPU budget and truncate the response mid-body.
+//
+// So the derived plaintext is cached per isolate, keyed on the ciphertext it
+// came from (and on the secret that decrypts it). The D1 read still happens
+// on every call, so an admin who changes the B2 key in Settings — or a
+// rotated SESSION_SECRET — yields a different key and a fresh decrypt on the
+// very next request. There is no staleness window.
+const configCache = new Map();
+
+// The settings row itself. Re-read on every call by default, so the Settings
+// page and every ordinary request see a credential change immediately. Only
+// the bulk download path opts into reuse (see SETTINGS_REUSE_MS), because
+// there the same six rows would otherwise be read once per document and a D1
+// query may count against the request's 50-subrequest budget.
+//
+// Keyed on the D1 binding rather than held in one global slot: a row read
+// through one database must never be served for another. In a Pages Function
+// the binding is per-request, so in practice this reuses the read within a
+// single export and nowhere else.
+const settingsCache = new WeakMap();
+
+async function readSettings(env, maxAgeMs) {
+  if (maxAgeMs > 0) {
+    const hit = settingsCache.get(env.DB);
+    if (hit && Date.now() - hit.at < maxAgeMs) return hit.m;
+  }
   const rows = await env.DB.prepare(
     "SELECT key, value FROM settings WHERE key IN ('b2_key_id_enc', 'b2_key_id_iv', 'b2_application_key_enc', 'b2_application_key_iv', 'b2_bucket_name', 'b2_endpoint')"
   ).all();
   const m = {};
   for (const r of (rows.results || [])) m[r.key] = r.value || '';
+  settingsCache.set(env.DB, { at: Date.now(), m });
+  return m;
+}
+
+// Load + decrypt the B2 credentials. Returns null when nothing is stored
+// or when the ciphertext can't be decrypted (e.g., SESSION_SECRET rotated).
+// `maxAgeMs` permits reusing a settings row read that recently; the default
+// of 0 always goes to D1.
+async function loadConfig(env, { maxAgeMs = 0 } = {}) {
+  if (!env?.DB) return null;
+  const m = await readSettings(env, maxAgeMs);
   if (!m.b2_key_id_enc || !m.b2_application_key_enc || !m.b2_bucket_name) return null;
+
+  // bucketName and endpoint are plaintext in `settings`, so they always come
+  // from the row just read — only the key derivation is reused.
+  const bucket = { bucketName: m.b2_bucket_name, endpoint: m.b2_endpoint || '' };
+  const secret = ensureSecret(env);
+  const cacheKey = `${secret}\u0000${m.b2_key_id_enc}\u0000${m.b2_key_id_iv}\u0000${m.b2_application_key_enc}\u0000${m.b2_application_key_iv}`;
+  const hit = configCache.get(cacheKey);
+  if (hit) return { ...hit, ...bucket };
+
   try {
-    const keyId = await decryptString(m.b2_key_id_enc, m.b2_key_id_iv, ensureSecret(env));
-    const applicationKey = await decryptString(m.b2_application_key_enc, m.b2_application_key_iv, ensureSecret(env));
-    return {
-      keyId,
-      applicationKey,
-      bucketName: m.b2_bucket_name,
-      endpoint: m.b2_endpoint || '',
-    };
+    const keyId = await decryptString(m.b2_key_id_enc, m.b2_key_id_iv, secret);
+    const applicationKey = await decryptString(m.b2_application_key_enc, m.b2_application_key_iv, secret);
+    if (configCache.size >= 8) configCache.clear();
+    configCache.set(cacheKey, { keyId, applicationKey });
+    return { keyId, applicationKey, ...bucket };
   } catch {
     return null;
   }
@@ -55,11 +98,38 @@ export async function b2Status(env) {
   return { configured: true, bucketName: cfg.bucketName, endpoint: cfg.endpoint };
 }
 
-// Authorize against B2 and return the per-request auth payload. Each call
-// hits b2_authorize_account; the auth token is good for ~24h but we don't
-// bother caching — the request cost is negligible and avoiding cache
-// invalidation across Worker instances is much simpler.
-async function authorize(cfg) {
+// Authorize against B2. The token is good for ~24h, and it IS cached, per
+// isolate, because the subrequest cost is not negligible: the deployment is on
+// Cloudflare's free plan, which allows 50 subrequests per request, and the
+// bulk document export walks every document in one request. Uncached, each
+// document costs two subrequests (authorize + download) instead of one, which
+// halves how many files fit in an export chunk. See
+// functions/api/admin/export-documents.js.
+//
+// Cache invalidation is handled by keying on the credentials themselves: an
+// admin who changes the B2 key in Settings gets a different cache key, so a
+// token minted for the old key is never served for the new one. The entry is
+// renewed at half the token's life, and `{ fresh: true }` forces a round trip
+// for callers that need one (credential verification, or retrying a request
+// B2 rejected with 401).
+const authCache = new Map();
+const AUTH_TTL_MS = 12 * 60 * 60 * 1000; // half of B2's ~24h token lifetime
+
+async function authorize(cfg, { fresh = false } = {}) {
+  const cacheKey = `${cfg.keyId}\u0000${cfg.applicationKey}`;
+  if (!fresh) {
+    const hit = authCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) return hit.auth;
+  }
+  const auth = await authorizeUncached(cfg);
+  // Bounded: credentials rotate rarely, and a stale key's entry is dead
+  // weight. Drop everything rather than implement an eviction policy.
+  if (authCache.size >= 8) authCache.clear();
+  authCache.set(cacheKey, { auth, expiresAt: Date.now() + AUTH_TTL_MS });
+  return auth;
+}
+
+async function authorizeUncached(cfg) {
   const credentials = btoa(`${cfg.keyId}:${cfg.applicationKey}`);
   const res = await fetch('https://api.backblazeb2.com/b2api/v3/b2_authorize_account', {
     method: 'GET',
@@ -180,13 +250,28 @@ export async function b2Put(env, key, body, mimeType) {
 // Stream a file's bytes back. The /file/<bucket>/<name> endpoint accepts
 // the global authorizationToken from b2_authorize_account — no separate
 // per-download token needed for private buckets.
+// Long enough that one bulk-export chunk reads the settings row once rather
+// than once per document, short enough that a credential change is picked up
+// almost immediately. Downloads only — every other entry point re-reads.
+const SETTINGS_REUSE_MS = 15_000;
+
 export async function b2Get(env, marker) {
-  const cfg = await loadConfig(env);
+  const cfg = await loadConfig(env, { maxAgeMs: SETTINGS_REUSE_MS });
   if (!cfg) throw new Error('B2 not configured');
-  const auth = await authorize(cfg);
   const key = parseMarker(marker).fileName;
-  const url = `${auth.downloadUrl}/file/${encodeURIComponent(cfg.bucketName)}/${encodeURIComponent(key)}`;
-  const res = await fetch(url, { headers: { Authorization: auth.authorizationToken } });
+  const get = async (auth) => fetch(
+    `${auth.downloadUrl}/file/${encodeURIComponent(cfg.bucketName)}/${encodeURIComponent(key)}`,
+    { headers: { Authorization: auth.authorizationToken } },
+  );
+
+  let res = await get(await authorize(cfg));
+  if (res.status === 401) {
+    // The cached token expired early or B2 revoked it. Re-authorize once and
+    // retry, rather than reporting the document as unavailable — in the bulk
+    // export a thrown error means the file is quietly left out of the backup.
+    res.body?.cancel().catch(() => {});
+    res = await get(await authorize(cfg, { fresh: true }));
+  }
   if (!res.ok) throw new Error(`B2 download failed: ${res.status}`);
   return res;
 }
@@ -224,7 +309,9 @@ function parseMarker(marker) {
 // real round trip (auth + list buckets). Returns true on success, throws
 // otherwise so the caller can surface the underlying B2 error message.
 export async function b2VerifyConfig({ keyId, applicationKey, bucketName }) {
-  const auth = await authorize({ keyId, applicationKey });
+  // Always a real round trip — the whole point is to prove these credentials
+  // work right now, so a cached token would defeat it.
+  const auth = await authorize({ keyId, applicationKey }, { fresh: true });
   await resolveBucketId(auth, bucketName);
   return true;
 }

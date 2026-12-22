@@ -20,7 +20,7 @@
 
 ## ⚠️ What is **not** fully secure on its own
 
-- **The default admin password `1234`** must be changed on first login. The change is auto-recorded in the audit log.
+- **The bootstrap admin password `1234`** opens a session only to a forced set-password screen; every admin endpoint refuses until a real password is set, and `1234` is never stored as the password. Until you have signed in once, anyone who reaches a fresh deployment can do the same, so sign in right after deploying. The change is auto-recorded in the audit log.
 - **`SESSION_SECRET`** lives in Cloudflare's secret store — never in the repo. Rotating it invalidates all active sessions, the encrypted Drive refresh token (you'd need to reconnect Drive), and all stashed passwords.
 - **Cloudflare account access** — anyone with access to your Cloudflare account can bypass app auth and read D1 directly. **Enable 2FA** on the Cloudflare account.
 - **Google account access** — the admin's Google account access compromises the documents folder and (if used as the recovery account) the admin password. **Enable 2FA** on Google.

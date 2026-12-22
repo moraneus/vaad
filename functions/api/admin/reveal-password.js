@@ -11,7 +11,7 @@
 //                                              or password is too old to have been stashed)
 
 import { json, error } from '../../lib/util.js';
-import { loadSession } from '../../lib/session.js';
+import { requireMasterAdmin } from '../../lib/guard.js';
 import { revealPassword } from '../../lib/password-stash.js';
 import { logAudit } from '../../lib/audit.js';
 
@@ -19,9 +19,9 @@ const VALID_SCOPES = new Set(['apartment-tenant', 'apartment-owner-legacy', 'own
 
 export const onRequestGet = async ({ request, env }) => {
   const db = env.DB;
-  const sess = await loadSession(db, request, env);
   // Master admin only — apartment-admins or owner-sessions can't peek.
-  if (!sess || sess.role !== 'admin' || sess.apartmentId) return error('אין הרשאה', 403);
+  const guard = await requireMasterAdmin(env, request); if (guard.error) return guard.error;
+  const sess = guard.sess;
 
   const url = new URL(request.url);
   const scope = url.searchParams.get('scope');

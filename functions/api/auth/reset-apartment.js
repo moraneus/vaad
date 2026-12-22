@@ -17,7 +17,7 @@
 //                      kill owner sessions
 
 import { json, error, readJSON, pickStr } from '../../lib/util.js';
-import { loadSession } from '../../lib/session.js';
+import { requireMasterAdmin } from '../../lib/guard.js';
 import { logAudit } from '../../lib/audit.js';
 import { generateRandomPassword, hashPassword, validatePassword } from '../../lib/crypto.js';
 import { stashPassword } from '../../lib/password-stash.js';
@@ -40,9 +40,9 @@ function resolveNewPassword(body) {
 
 export const onRequestPost = async ({ request, env }) => {
   const db = env.DB;
-  const sess = await loadSession(db, request, env);
   // Master admin only — apartment-admins can't reset other apartments.
-  if (!sess || sess.role !== 'admin' || sess.apartmentId) return error('אין הרשאה', 403);
+  const guard = await requireMasterAdmin(env, request); if (guard.error) return guard.error;
+  const sess = guard.sess;
   let body; try { body = await readJSON(request); } catch { return error('בקשה לא תקינה'); }
   const apartmentId = pickStr(body.apartmentId, 80);
   const userKind = pickStr(body.userKind, 16) === 'owner' ? 'owner' : 'tenant';

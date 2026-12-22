@@ -175,9 +175,9 @@ export async function renderLogin(onSuccess) {
           setHTML(roleFieldsEl, '');
         }
 
-        // Google-OAuth availability depends on the chosen role. Renter side
-        // looks at apt.hasOauth (apartment_recovery); owner
-        // side looks at hasOwnerOauth (owner_recovery).
+        // Google-OAuth availability depends on the chosen role. The renter
+        // side looks at apt.hasOauth (apartment_recovery); the owner side
+        // looks at hasOwnerOauth (owner_recovery).
         const oauthAvailable = userKind === 'owner' ? !!apt.hasOwnerOauth : !!apt.hasOauth;
         setGoogleButtonState(fieldsEl, oauthAvailable ? 'available' : 'unavailable');
 

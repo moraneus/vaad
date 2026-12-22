@@ -38,6 +38,34 @@ curl -X POST -H "x-cron-secret: <YOUR_CRON_SECRET>" \
   https://<cf-cron-worker>.<cf-account-subdomain>.workers.dev/run-extend
 ```
 
+### Upgrading from a version without the `owners` table
+
+Older versions of `schema.sql` backfilled owners on every run. That migration was removed because it re-created any owner you had deleted (and could restore a legacy password hash). If you are upgrading a database that predates the `owners` table, run this **once, by hand**, after applying the schema.
+
+**Do not run it against a database that already has owners** — it would recreate any owner you have since deleted, which is the same flaw that got it removed from `schema.sql` in the first place.
+
+```sql
+INSERT INTO owners (id, name, phone, email, password_hash, password_salt, iterations, password_set_at)
+SELECT 'own-' || a.id,
+       COALESCE(NULLIF(occ.owner_name, ''), NULLIF(a.owner, ''), 'בעלים דירה ' || a.number),
+       COALESCE(NULLIF(occ.owner_phone, ''), NULLIF(a.phone, '')),
+       NULLIF(occ.owner_email, ''),
+       aoa.password_hash, aoa.password_salt, aoa.iterations, aoa.password_set_at
+  FROM apartments a
+  LEFT JOIN apartment_occupancy   occ ON occ.apartment_id = a.id
+  LEFT JOIN apartment_owner_auth  aoa ON aoa.apartment_id = a.id
+ WHERE NOT EXISTS (SELECT 1 FROM apartment_owner_link l WHERE l.apartment_id = a.id)
+   AND NOT EXISTS (SELECT 1 FROM owners o WHERE o.id = 'own-' || a.id);
+
+INSERT INTO apartment_owner_link (apartment_id, owner_id)
+SELECT a.id, 'own-' || a.id
+  FROM apartments a
+ WHERE NOT EXISTS (SELECT 1 FROM apartment_owner_link l WHERE l.apartment_id = a.id)
+   AND EXISTS (SELECT 1 FROM owners o WHERE o.id = 'own-' || a.id);
+```
+
+Save it to a file and run `npx wrangler d1 execute <your-d1-name> --remote --file=./owners-backfill.sql`. Do not add it back to `schema.sql`.
+
 ## Custom domain
 
 In the Cloudflare dashboard:
