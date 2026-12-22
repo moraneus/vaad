@@ -14,6 +14,7 @@ import { renderContacts } from './views/contacts.js';
 import { renderDocuments } from './views/documents.js';
 import { renderReminders } from './views/reminders.js';
 import { renderTickets } from './views/tickets.js';
+import { renderCommittee } from './views/committee.js';
 import { renderReports } from './views/reports.js';
 import { renderAbout } from './views/about.js';
 import { renderSettings } from './views/settings.js';
@@ -29,6 +30,7 @@ const ROUTES = {
   documents: renderDocuments,
   reminders: renderReminders,
   tickets: renderTickets,
+  committee: renderCommittee,
   reports: renderReports,
   about: renderAbout,
   settings: renderSettings,

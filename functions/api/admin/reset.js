@@ -23,6 +23,7 @@ export const onRequestPost = async ({ request, env }) => {
   } catch (_) { /* ignore — admin can clean up manually */ }
 
   await db.batch([
+    db.prepare('DELETE FROM committee_log'),
     db.prepare('DELETE FROM document_links'),
     db.prepare('DELETE FROM expense_payment_documents'),
     db.prepare('DELETE FROM documents'),

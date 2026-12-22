@@ -4,6 +4,7 @@
 import { sendBatchEmail, emailEnabled, emailFooter } from './email.js';
 import { logAudit } from './audit.js';
 import { resolveApartmentFee, feeValueAtMonth } from './fee-resolver.js';
+import { reportItems, publishedOnly } from './committee-log-rules.js';
 
 const HE_MONTHS = ['ינואר', 'פברואר', 'מרץ', 'אפריל', 'מאי', 'יוני', 'יולי', 'אוגוסט', 'ספטמבר', 'אוקטובר', 'נובמבר', 'דצמבר'];
 
@@ -167,7 +168,23 @@ async function buildReportData(db, year, month) {
       ORDER BY ep.paid_on DESC, ep.id`
   ).bind(year, month).all().then(r => r.results || []);
 
+  // Published committee work completed this month. `details` (the committee's
+  // private notes) is deliberately NOT selected: what is not in the row cannot
+  // leak into the email. The monthly email never carries planned work.
+  const logRows = await db.prepare(
+    `SELECT id, title, category, status, done_on, report_note, include_in_report
+       FROM committee_log
+      WHERE include_in_report = 1 AND status = 'done' AND substr(done_on, 1, 7) = ?
+      ORDER BY done_on, title`
+  ).bind(`${year}-${String(month).padStart(2, '0')}`).all().then(r => r.results || [])
+    // Fail soft: this block is an addition to the fee report and must never abort it
+    // (e.g. committee_log missing because schema.sql did not complete).
+    .catch((e) => { console.error('monthly report: committee_log query failed', e); return []; });
+  const committee = reportItems(publishedOnly(logRows), { kind: 'month', year, month }).done
+    .map(i => ({ title: i.title, category: i.category, doneOn: i.done_on, reportNote: i.report_note }));
+
   return {
+    committee,
     buildingName: settings.building_name || 'ועד הבית',
     buildingAddress: settings.building_address || '',
     bankInfo: { name: settings.bank_name, branch: settings.bank_branch, account: settings.bank_account_number, holder: settings.bank_account_holder, iban: settings.bank_iban },
@@ -200,6 +217,14 @@ function renderReportHtml(d) {
       <td style="padding:6px;border-bottom:1px solid #e2e8f0">${esc(e.name)}</td>
       <td style="padding:6px;border-bottom:1px solid #e2e8f0;color:#64748b">${esc(e.category || '—')}</td>
       <td style="padding:6px;border-bottom:1px solid #e2e8f0;text-align:end;font-weight:600">${esc(fmt(e.amount))}</td>
+    </tr>
+  `).join('');
+
+  const committeeRows = (d.committee || []).map(c => `
+    <tr>
+      <td style="padding:6px;border-bottom:1px solid #e2e8f0"><div style="font-weight:600">${esc(c.title)}</div>${c.reportNote ? `<div style="font-size:12px;color:#64748b;margin-top:2px">${esc(c.reportNote)}</div>` : ''}</td>
+      <td style="padding:6px;border-bottom:1px solid #e2e8f0;color:#64748b">${esc(c.category || '—')}</td>
+      <td style="padding:6px;border-bottom:1px solid #e2e8f0;color:#64748b;white-space:nowrap">${esc(fmtISODate(c.doneOn))}</td>
     </tr>
   `).join('');
 
@@ -258,6 +283,14 @@ function renderReportHtml(d) {
         </table>
       ` : ''}
 
+      ${committeeRows ? `
+        <h2 style="font-size:15px;color:#1f4068;border-bottom:1px solid #e2e8f0;padding-bottom:6px;margin:20px 0 10px">עבודות שבוצעו</h2>
+        <table style="width:100%;border-collapse:collapse;font-size:13px">
+          <thead><tr><th style="text-align:start;padding:6px;background:#f1f5f9;color:#475569">עבודה</th><th style="text-align:start;padding:6px;background:#f1f5f9;color:#475569">קטגוריה</th><th style="text-align:start;padding:6px;background:#f1f5f9;color:#475569">תאריך</th></tr></thead>
+          <tbody>${committeeRows}</tbody>
+        </table>
+      ` : ''}
+
       ${paymentMethodsBlock}
 
       ${emailFooter(d.buildingName)}
@@ -288,6 +321,13 @@ function renderPaymentMethods(d) {
       ${lines.map(l => `<div style="font-size:13px;padding:3px 0">${l}</div>`).join('')}
     </div>
   `;
+}
+
+// ISO 'YYYY-MM-DD' -> 'DD.MM.YYYY' (the product's display format). Built from the
+// string, not new Date(), which shifts the day west of UTC.
+function fmtISODate(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(s || ''));
+  return m ? `${m[3]}.${m[2]}.${m[1]}` : '';
 }
 
 function esc(s) {

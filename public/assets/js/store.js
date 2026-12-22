@@ -2,12 +2,12 @@
 // that views depend on, exposes async mutators that hit the server and refresh
 // the local cache.
 
-import { api, getCache, getSession as _getSession, getSettings as _getSettings, getApartments, getPayments, getExpenses, getExpensePayments, getContacts, getDocuments, getReminders, getAdjustments, getAdjustmentPayments, getFeeOverrides, getApartmentFeeHistory, getOwners, getInfrastructureExpenses, getInfrastructureDemands, getInfrastructurePayments, getVaadMembers, getTickets, getOtherIncome, refreshAll, refreshSession, subscribe } from './api.js';
+import { api, getCache, getSession as _getSession, getSettings as _getSettings, getApartments, getPayments, getExpenses, getExpensePayments, getContacts, getDocuments, getReminders, getAdjustments, getAdjustmentPayments, getFeeOverrides, getApartmentFeeHistory, getOwners, getInfrastructureExpenses, getInfrastructureDemands, getInfrastructurePayments, getVaadMembers, getTickets, getOtherIncome, getCommitteeLog, refreshAll, refreshSession, subscribe } from './api.js';
 
 export { subscribe, refreshAll, refreshSession };
 export const getSession = _getSession;
 export const getSettings = _getSettings;
-export { getApartments, getPayments, getExpenses, getExpensePayments, getContacts, getDocuments, getReminders, getAdjustments, getAdjustmentPayments, getFeeOverrides, getApartmentFeeHistory, getOwners, getInfrastructureExpenses, getInfrastructureDemands, getInfrastructurePayments, getVaadMembers, getTickets, getOtherIncome };
+export { getApartments, getPayments, getExpenses, getExpensePayments, getContacts, getDocuments, getReminders, getAdjustments, getAdjustmentPayments, getFeeOverrides, getApartmentFeeHistory, getOwners, getInfrastructureExpenses, getInfrastructureDemands, getInfrastructurePayments, getVaadMembers, getTickets, getOtherIncome, getCommitteeLog };
 
 // Read-only helpers
 export const getDocument = (id) => getDocuments().find(d => d.id === id);
@@ -97,6 +97,18 @@ export async function upsertOtherIncome(row) {
 }
 export async function deleteOtherIncome(id) {
   await api.deleteOtherIncome(id);
+  await refreshAll();
+}
+// ---- Committee log (admin-only writes) ----
+export async function upsertCommitteeItem(item) {
+  const res = item.id
+    ? await api.updateCommitteeItem(item.id, item)
+    : await api.createCommitteeItem(item);
+  await refreshAll();
+  return res;
+}
+export async function deleteCommitteeItem(id) {
+  await api.deleteCommitteeItem(id);
   await refreshAll();
 }
 export async function setExpensePaymentFrozen(id, frozen) {

@@ -1040,3 +1040,23 @@ UPDATE expenses
    SET end_date = date('now')
  WHERE status IN ('closed', 'paused')
    AND (end_date IS NULL OR end_date = '');
+
+
+-- Committee log ("יומן ועד"): the committee's private record of work done and
+-- planned. `details` is INTERNAL and never served to tenants; `report_note` is
+-- the text written for residents. Items with status='done' must carry done_on
+-- (enforced by the API: a dateless done item belongs to no year).
+CREATE TABLE IF NOT EXISTS committee_log (
+  id                TEXT PRIMARY KEY,
+  title             TEXT NOT NULL,
+  details           TEXT,
+  report_note       TEXT,
+  category          TEXT,
+  status            TEXT NOT NULL DEFAULT 'todo',
+  target_date       TEXT,
+  done_on           TEXT,
+  include_in_report INTEGER NOT NULL DEFAULT 0,
+  created_at        TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_committee_log_status ON committee_log(status, done_on);

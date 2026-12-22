@@ -173,6 +173,7 @@ export function renderShell(currentRoute) {
     { id: 'documents',     icon: Icon.documents,  tenant: false },
     { id: 'reminders',     icon: Icon.reminders,  tenant: false },
     { id: 'tickets',       icon: Icon.tickets,    tenant: true  },
+    { id: 'committee',     icon: Icon.reports,    tenant: false },
     { id: 'reports',       icon: Icon.reports,    tenant: true  },
     { id: 'about',         icon: Icon.about,      tenant: true  },
     { id: 'settings',      icon: Icon.settings,   tenant: true  },

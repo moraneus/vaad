@@ -211,6 +211,10 @@ export const api = {
   createOtherIncome: (payload) => call('/api/other-income', opts('POST', payload)),
   updateOtherIncome: (id, payload) => call(`/api/other-income?id=${encodeURIComponent(id)}`, opts('PUT', payload)),
   deleteOtherIncome: (id) => call(`/api/other-income?id=${encodeURIComponent(id)}`, opts('DELETE')),
+  committeeLog: () => call('/api/committee-log'),
+  createCommitteeItem: (payload) => call('/api/committee-log', opts('POST', payload)),
+  updateCommitteeItem: (id, payload) => call(`/api/committee-log?id=${encodeURIComponent(id)}`, opts('PUT', payload)),
+  deleteCommitteeItem: (id) => call(`/api/committee-log?id=${encodeURIComponent(id)}`, opts('DELETE')),
 
   // Receipts
   receipts: (apartmentId) => {
@@ -302,6 +306,7 @@ const cache = {
   vaadMembers: [],
   tickets: [],
   otherIncome: [],
+  committeeLog: [],
 };
 
 const subscribers = new Set();
@@ -318,7 +323,7 @@ export async function refreshSession() {
 
 export async function refreshAll() {
   if (!cache.session?.loggedIn) return;
-  const [settings, apt, pay, exp, expPay, con, docs, rems, adj, adjPay, ov, aptFee, owners, infE, infD, infP, vm, tk, oInc] = await Promise.all([
+  const [settings, apt, pay, exp, expPay, con, docs, rems, adj, adjPay, ov, aptFee, owners, infE, infD, infP, vm, tk, oInc, clog] = await Promise.all([
     api.getSettings().catch(() => null),
     api.apartments().catch(() => ({ apartments: [] })),
     api.payments().catch(() => ({ payments: [] })),
@@ -338,6 +343,7 @@ export async function refreshAll() {
     api.vaadMembers().catch(() => ({ members: [] })),
     api.tickets().catch(() => ({ tickets: [] })),
     api.otherIncome().catch(() => ({ otherIncome: [] })),
+    api.committeeLog().catch(() => ({ items: [] })),
   ]);
   cache.settings = settings;
   // Sync the global display-decimals preference with whatever the admin
@@ -361,6 +367,7 @@ export async function refreshAll() {
   cache.vaadMembers = vm.members || [];
   cache.tickets = tk.tickets || [];
   cache.otherIncome = oInc.otherIncome || [];
+  cache.committeeLog = clog.items || [];
   notify();
 }
 
@@ -382,5 +389,6 @@ export const getInfrastructureExpenses = () => cache.infrastructureExpenses;
 export const getInfrastructureDemands = () => cache.infrastructureDemands;
 export const getInfrastructurePayments = () => cache.infrastructurePayments;
 export const getOtherIncome = () => cache.otherIncome;
+export const getCommitteeLog = () => cache.committeeLog;
 export const getVaadMembers = () => cache.vaadMembers;
 export const getTickets = () => cache.tickets;

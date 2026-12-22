@@ -1,6 +1,7 @@
 // Reports — monthly / yearly / custom range · cash flow vs accounting · CSV / PDF print
 
-import { getApartments, getPayments, getExpenses, getSettings } from '../store.js';
+import { getApartments, getPayments, getExpenses, getSettings, getCommitteeLog } from '../store.js';
+import { reportItems, publishedOnly } from '../committee-log.js';
 import { fmtCurrency, esc, fmtDate, fmtMonth, downloadBlob, todayISO } from '../utils.js';
 import { t, monthName } from '../i18n.js';
 import { monthSummary, yearSummary, rangeSummary, aggregateByCategory, cumulativeBalance, knownYears } from '../calc.js';
@@ -81,6 +82,34 @@ export function renderReports() {
   if (scope === 'monthly') renderMonthlyReport();
   else if (scope === 'yearly') renderYearlyReport();
   else renderRangeReport();
+}
+
+// Committee-log block shared by every report surface. Only published items
+// are rendered (an admin's cache holds everything, and what the admin prints
+// must equal what residents received). Scope rules, including "a monthly
+// report never lists planned work", live in reportItems. The internal
+// `details` field is deliberately never read here.
+function renderCommitteeBlock(reportScope) {
+  const { done, planned } = reportItems(publishedOnly(getCommitteeLog()), reportScope);
+  if (!done.length && !planned.length) return '';
+  const row = (it, date) => `
+    <li style="margin-bottom:8px">
+      <strong>${esc(it.title)}</strong>
+      ${it.category ? `<span class="badge">${esc(it.category)}</span>` : ''}
+      ${date ? `<span class="muted" style="font-size:12px">${esc(fmtDate(date))}</span>` : ''}
+      ${it.reportNote ? `<div class="muted" style="white-space:pre-wrap; font-size:13px">${esc(it.reportNote)}</div>` : ''}
+    </li>`;
+  const half = (key, list, dateOf) => list.length ? `
+    <h4 style="margin:8px 0 4px">${esc(t(key))}</h4>
+    <ul style="margin:0; padding-inline-start:20px">${list.map(it => row(it, dateOf(it))).join('')}</ul>` : '';
+  return `
+    <div class="card" style="break-inside:avoid-page">
+      <div class="card__header"><h3 class="card__title">${esc(t('reports.committee.heading'))}</h3></div>
+      <div style="padding:0 16px 12px">
+        ${half('reports.committee.done', done, it => it.doneOn)}
+        ${half('reports.committee.planned', planned, it => it.targetDate)}
+      </div>
+    </div>`;
 }
 
 function renderMonthlyReport() {
@@ -218,6 +247,8 @@ function renderMonthlyReport() {
         </div>
       </div>
     ` : ''}
+
+    ${renderCommitteeBlock({ kind: 'month', year: curYear, month: curMonth })}
   `);
 }
 
@@ -343,6 +374,8 @@ function renderYearlyReport() {
         </div>
       </div>
     ` : ''}
+
+    ${renderCommitteeBlock({ kind: 'year', year: curYear })}
   `);
 }
 
@@ -471,6 +504,8 @@ function renderRangeReport() {
         </div>
       </div>
     ` : ''}
+
+    ${renderCommitteeBlock({ kind: 'range', from: rangeFrom, to: rangeTo })}
   `);
 }
 
