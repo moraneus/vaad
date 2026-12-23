@@ -14,9 +14,10 @@ import {
 import { fmtDate, fmtCurrency, esc, todayISO, downloadBlob, sortHistory } from '../utils.js';
 import { t, fmtDateTime } from '../i18n.js';
 import { setHTML, renderPageHeader, openModal, confirmDialog, toast, requireAdmin, Icon } from '../ui.js';
-import { api } from '../api.js';
+import { api, healGate404 } from '../api.js';
 import { wireLiveValidator, validatePassword } from '../password.js';
 import { openPasswordManagerDialog } from './apartments.js';
+import { walkExport, filenameFromDisposition, isMasterSession } from '../doc-export.js';
 
 let driveStatus = null;
 let storageStatusData = null;
@@ -494,6 +495,10 @@ function drawSettings() {
         <h3 style="margin-top:0; font-size:15px">${esc(t('settings.backup'))}</h3>
         <p class="muted" style="font-size:13px">${esc(t('settings.backup.hint'))}</p>
         <button class="btn btn--primary" id="exp">${Icon.download} ${esc(t('settings.backup.export'))}</button>
+        ${isMasterSession(session) ? `
+          <p class="muted" style="font-size:13px; margin-top:16px">${esc(t('settings.backup.docsHint'))}</p>
+          <button class="btn btn--primary" id="exp-docs">${Icon.download} <span id="exp-docs-label">${esc(t('settings.backup.exportDocs'))}</span></button>
+        ` : ''}
       </div>
 
       ${sectionHeader(t('settings.section.danger'))}
@@ -825,6 +830,51 @@ function drawSettings() {
       toast(t('settings.backup.exported'), 'success');
     } catch (err) { toast(err.message || t('common.error'), 'danger'); }
   });
+
+  document.getElementById('exp-docs')?.addEventListener('click', (e) => exportAllDocuments(e.currentTarget));
+}
+
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+// Walks /api/admin/export-documents chunk by chunk (the server caps each at
+// 40 documents) and saves each ZIP from a blob. Never navigates to the URL, so
+// a 401/500 surfaces as a toast instead of raw JSON over the app. The total and
+// the next offset come from the first response's headers: no extra request.
+async function exportAllDocuments(btn) {
+  if (btn.disabled) return;
+  const label = document.getElementById('exp-docs-label');
+  const idle = label.textContent;
+  btn.disabled = true;
+  try {
+    const out = await walkExport({
+      fetchChunk: async (from) => {
+        const res = await fetch(`/api/admin/export-documents?from=${from}`, { credentials: 'same-origin' });
+        if (!res.ok) {
+          // A bare 404 here is the URL-prefix gate, not a real failure: heal it
+          // the same way call() does rather than toasting "HTTP 404".
+          await healGate404(res);
+          const body = await res.json().catch(() => null);
+          throw new Error(body?.error || `HTTP ${res.status}`);
+        }
+        return {
+          get: (n) => res.headers.get(n),
+          blob: res.blob(),
+          filename: filenameFromDisposition(res.headers.get('content-disposition')),
+        };
+      },
+      save: downloadBlob,
+      // Browsers throttle back-to-back programmatic downloads; let this one start.
+      pause: () => sleep(1200),
+      onProgress: ({ part, parts }) => { label.textContent = t('settings.backup.docsProgress', { n: part, total: parts }); },
+    });
+    if (out.empty) toast(t('settings.backup.docsEmpty'), 'warning');
+    else toast(t('settings.backup.docsDone', { n: out.saved }), 'success', 8000);
+  } catch (err) {
+    toast(t('settings.backup.docsFailed', { n: err.part || 1, total: err.parts || 1, msg: err.message || t('common.error'), done: err.saved || 0 }), 'danger', 10000);
+  } finally {
+    label.textContent = idle;
+    btn.disabled = false;
+  }
 }
 
 function openCountDialog(entry = null) {

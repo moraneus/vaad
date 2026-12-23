@@ -10,8 +10,9 @@
 // per-building one.
 
 import { decryptString } from './crypto.js';
+import { sessionSecret } from './secret.js';
 
-const ensureSecret = (env) => env.SESSION_SECRET || 'dev-only-secret-change-me-in-production-please-1234567890';
+const ensureSecret = (env) => sessionSecret(env);
 
 // Best-effort decryption of the settings-stored API key. Returns null when
 // no key is stored or the ciphertext is unreadable (e.g., SESSION_SECRET

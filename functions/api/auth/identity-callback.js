@@ -5,9 +5,9 @@
 //   register/replace + scope='master'        : write to admin_recovery (master admin only)
 //   register/replace + scope='apartment:<id>': write to apartment_recovery for that apt
 //   reset + scope='master'                   : verify match in admin_recovery, mint admin token,
-//                                              redirect to /?reset=<token>
+//                                              redirect to <app root>?reset=<token>
 //   reset + scope='apartment:<id>'           : verify match in apartment_recovery, mint apartment
-//                                              token, redirect to /?reset=<token>&apt=<id>
+//                                              token, redirect to <app root>?reset=<token>&apt=<id>
 
 import { uid, clientIP, userAgent } from '../../lib/util.js';
 import { loadSession, createSession, setCookie, readNamedCookie } from '../../lib/session.js';
@@ -15,6 +15,7 @@ import { exchangeAndFetchEmail } from '../../lib/identity-oauth.js';
 import { randomToken, safeEqual } from '../../lib/crypto.js';
 import { isMasterAdmin } from '../../lib/guard.js';
 import { logAudit } from '../../lib/audit.js';
+import { appBase, rebaseHtml, hasGateCookie, APP_BASE_TOKEN } from '../../lib/url-prefix.js';
 
 const RESET_TTL_MIN = 30;
 const STATE_TTL_MIN = 30;
@@ -27,8 +28,8 @@ const html = (status, message, ok = false) => new Response(
    a{color:#1f4068}</style></head>
    <body><h1 class="${ok ? 'ok' : 'err'}">${ok ? '✓ אומת בהצלחה' : '✗ אימות נכשל'}</h1>
    <p>${message}</p>
-   <p><a href="/#settings">חזרה להגדרות</a></p>
-   <script>setTimeout(() => location.href = '/#settings', 2500);</script>
+   <!--APPNAV--><p><a href="${APP_BASE_TOKEN}#settings">חזרה להגדרות</a></p>
+   <script>setTimeout(() => location.href = '${APP_BASE_TOKEN}#settings', 2500);</script><!--/APPNAV-->
    </body></html>`,
   { status, headers: { 'content-type': 'text/html; charset=utf-8' } },
 );
@@ -55,7 +56,13 @@ export const onRequestGet = async (ctx) => {
   // The nonce cookie is single-use: once the gate in handleCallback has passed
   // (the state row is already consumed), expire it on whatever response follows.
   const gate = { passed: false };
-  const res = await respond(ctx, gate);
+  const raw = await respond(ctx, gate);
+  // The real prefix may be shown only after the state was validated, or to a
+  // browser that already holds the gate cookie. Everyone else (this route is
+  // root-exempt, so anyone can call it) gets the page without the app link.
+  const known = gate.passed
+    || await hasGateCookie(ctx.request.headers.get('cookie'), ctx.env.URL_PREFIX, ctx.env.SESSION_SECRET);
+  const res = await rebaseHtml(raw, ctx.env.URL_PREFIX, known);
   if (gate.passed) setCookie(res, ctx.env, '', 0, ctx.request, nonceCookieName(ctx.request));
   return res;
 };
@@ -89,12 +96,13 @@ const respond = async (ctx, gate) => {
 // verified email. Production (onRequestGet -> respond) never passes it.
 export async function handleCallback({ request, env }, gate, exchange = exchangeAndFetchEmail) {
   const db = env.DB;
+  const base = appBase(env.URL_PREFIX); // '/' unless a secret URL prefix is set
   const url = new URL(request.url);
   const code = url.searchParams.get('code');
   const state = url.searchParams.get('state');
   const errorParam = url.searchParams.get('error');
 
-  if (errorParam) return html(400, `Google denied access: ${errorParam}.`);
+  if (errorParam) return html(400, `Google denied access: ${escapeHtml(errorParam)}.`);
   if (!code || !state) return html(400, 'חסרים פרמטרים. נסה שוב מהגדרות.');
 
   // Validate + consume state
@@ -228,7 +236,7 @@ export async function handleCallback({ request, env }, gate, exchange = exchange
         ownerId: owner.id,
       }, env, request);
       await logAudit(db, request, { event: 'login', role, userLabel, success: true, meta: { method: 'oauth', ownerId: owner.id, email } });
-      const res = new Response(null, { status: 302, headers: { location: '/' } });
+      const res = new Response(null, { status: 302, headers: { location: base } });
       setCookie(res, env, session.token, 60 * 60 * Number(env.SESSION_TTL_HOURS || 12), request);
       return res;
     }
@@ -253,7 +261,7 @@ export async function handleCallback({ request, env }, gate, exchange = exchange
         userKind: 'tenant',
       }, env, request);
       await logAudit(db, request, { event: 'login', role, userLabel, apartmentId: apt.id, success: true, meta: { method: 'oauth', email } });
-      const res = new Response(null, { status: 302, headers: { location: '/' } });
+      const res = new Response(null, { status: 302, headers: { location: base } });
       setCookie(res, env, session.token, 60 * 60 * Number(env.SESSION_TTL_HOURS || 12), request);
       return res;
     }
@@ -271,7 +279,7 @@ export async function handleCallback({ request, env }, gate, exchange = exchange
       }
       const session = await createSession(db, { role: 'admin', userLabel: 'מנהל' }, env, request);
       await logAudit(db, request, { event: 'login', role: 'admin', userLabel: 'מנהל', success: true, meta: { method: 'oauth' } });
-      const res = new Response(null, { status: 302, headers: { location: '/' } });
+      const res = new Response(null, { status: 302, headers: { location: base } });
       setCookie(res, env, session.token, 60 * 60 * Number(env.SESSION_TTL_HOURS || 12), request);
       return res;
     }
@@ -296,7 +304,7 @@ export async function handleCallback({ request, env }, gate, exchange = exchange
         `INSERT INTO owner_password_reset_tokens (id, owner_id, token_hash, expires_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?)`
       ).bind(uid('opr-'), ownerId, tokenHash, expiresAt, clientIP(request), userAgent(request)).run();
       await logAudit(db, request, { event: 'identity_reset_minted', role: 'tenant', userLabel: `owner:${ownerId}`, success: true, meta: { scope: stateRow.scope, email } });
-      return new Response(null, { status: 302, headers: { location: `/?reset=${encodeURIComponent(plainToken)}&owner=${encodeURIComponent(ownerId)}` } });
+      return new Response(null, { status: 302, headers: { location: `${base}?reset=${encodeURIComponent(plainToken)}&owner=${encodeURIComponent(ownerId)}` } });
     }
     if (kind === 'master') {
       const recovery = await db.prepare('SELECT email FROM admin_recovery WHERE id = 1').first();
@@ -310,7 +318,7 @@ export async function handleCallback({ request, env }, gate, exchange = exchange
       await db.prepare(`INSERT INTO password_reset_tokens (id, type, token_hash, expires_at, ip, user_agent) VALUES (?, 'admin', ?, ?, ?, ?)`)
         .bind(uid('pwr-'), tokenHash, expiresAt, clientIP(request), userAgent(request)).run();
       await logAudit(db, request, { event: 'identity_reset_minted', role: 'admin', userLabel: 'מנהל', success: true, meta: { scope: 'master', email } });
-      return new Response(null, { status: 302, headers: { location: `/?reset=${encodeURIComponent(plainToken)}` } });
+      return new Response(null, { status: 302, headers: { location: `${base}?reset=${encodeURIComponent(plainToken)}` } });
     }
     // Apartment scope reset — picks the right recovery + token tables based
     // on userKind (tenant vs owner).
@@ -330,7 +338,7 @@ export async function handleCallback({ request, env }, gate, exchange = exchange
     ).bind(uid(tokenPrefix), apartmentId, tokenHash, expiresAt, clientIP(request), userAgent(request)).run();
     await logAudit(db, request, { event: 'identity_reset_minted', role: 'tenant', userLabel: `apt:${apartmentId}`, apartmentId, success: true, meta: { scope: stateRow.scope, email } });
     const roleQS = userKind === 'owner' ? '&role=owner' : '';
-    return new Response(null, { status: 302, headers: { location: `/?reset=${encodeURIComponent(plainToken)}&apt=${encodeURIComponent(apartmentId)}${roleQS}` } });
+    return new Response(null, { status: 302, headers: { location: `${base}?reset=${encodeURIComponent(plainToken)}&apt=${encodeURIComponent(apartmentId)}${roleQS}` } });
   }
 
   return html(400, 'מטרה לא חוקית.');

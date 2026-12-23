@@ -97,7 +97,6 @@ export async function renderLogin(onSuccess) {
         <div class="field field--required">
           <label class="field__label" for="admin-pass">${esc(t('login.adminPassword'))}</label>
           <input class="input" id="admin-pass" name="admin-pass" type="password" autocomplete="current-password" required />
-          <div class="field__hint">${t('login.adminHint')}</div>
         </div>
         <div style="text-align:end; margin-top:-8px; margin-bottom:8px">
           <button type="button" id="forgot-pwd-link" class="btn btn--ghost" style="font-size:12px; padding:4px 8px">${esc(t('login.forgotPassword'))}</button>
@@ -397,7 +396,7 @@ function renderResetForm(root, token, apartmentId, role, onSuccess) {
           <button class="btn btn--primary btn--block" type="submit" id="reset-submit" disabled>${esc(t('login.reset.submit'))}</button>
 
           <div style="margin-top:14px; text-align:center">
-            <a href="/" style="font-size:12px; color:var(--c-text-muted)">${esc(t('login.reset.backToLogin'))}</a>
+            <a href="./" style="font-size:12px; color:var(--c-text-muted)">${esc(t('login.reset.backToLogin'))}</a>
           </div>
         </form>
       </section>
@@ -432,7 +431,7 @@ function renderResetForm(root, token, apartmentId, role, onSuccess) {
       await api.resetPassword(payload);
       toast(t('login.reset.done'), 'success');
       // Strip the ?reset= query and re-render the regular login screen.
-      history.replaceState(null, '', '/');
+      history.replaceState(null, '', './');
       renderLogin(onSuccess);
     } catch (err) {
       toast(err.message || t('common.error'), 'danger');

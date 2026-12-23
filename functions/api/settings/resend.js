@@ -17,6 +17,7 @@ import { requireAdmin } from '../../lib/guard.js';
 import { logAudit } from '../../lib/audit.js';
 import { encryptString, hashPassword, verifyPassword, randomToken } from '../../lib/crypto.js';
 import { sendEmail } from '../../lib/email.js';
+import { sessionSecret } from '../../lib/secret.js';
 
 const VERIFY_TTL_MIN = 10;
 const CODE_LENGTH = 6;
@@ -93,7 +94,7 @@ export const onRequestPost = async ({ request, env }) => {
     if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
       return error('כתובת מייל לא תקפה', 400);
     }
-    const secret = env.SESSION_SECRET || 'dev-only-secret-change-me-in-production-please-1234567890';
+    const secret = sessionSecret(env);
     const { ciphertext, iv } = await encryptString(apiKey, secret);
     // Update flag is wiped on every save, so a new key always re-verifies.
     await writeSetting(db, 'resend_api_key_enc', ciphertext);

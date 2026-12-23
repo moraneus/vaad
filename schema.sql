@@ -794,7 +794,7 @@ CREATE TABLE IF NOT EXISTS login_attempts (
   PRIMARY KEY (ip, bucket)
 );
 
--- Seed defaults: admin password = "1234" (must be changed)
+-- Seed defaults: admin_auth holds the NEEDS_INIT sentinel (no password; first login uses the INITIAL_ADMIN_PASSWORD secret and must set a real one)
 -- The seed below uses a placeholder; the first /api/auth/init call will set the
 -- real PBKDF2 hash. We insert a sentinel here so the table is non-empty.
 INSERT OR IGNORE INTO admin_auth (id, password_hash, password_salt, iterations, updated_at)

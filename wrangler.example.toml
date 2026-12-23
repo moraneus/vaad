@@ -46,7 +46,10 @@ database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 
 # ---- Secrets (set with `wrangler pages secret put NAME` — never commit values) ----
 # Required:
-#   SESSION_SECRET        — random 48+ bytes, signs cookies + encrypts Drive token / Resend key
+#   SESSION_SECRET        — random 48+ bytes, signs cookies + encrypts Drive token / Resend key.
+#                           No fallback: without it every API request fails with a 500.
+#   INITIAL_ADMIN_PASSWORD — one-time password for the FIRST admin login (fresh install only).
+#                           No default: unset means the admin login refuses every password.
 # Required ONLY if you want Google Drive as a storage backend:
 #   GOOGLE_CLIENT_ID      — OAuth Client ID from Google Cloud Console
 #   GOOGLE_CLIENT_SECRET  — OAuth Client Secret from Google Cloud Console

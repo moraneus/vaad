@@ -3,11 +3,12 @@
 // The app cannot see, read, or modify any other file in the user's Drive.
 
 import { encryptString, decryptString, randomToken } from './crypto.js';
+import { sessionSecret } from './secret.js';
 
 const FOLDER_NAME = 'vaad-docs';
 const SCOPE = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email';
 
-const ensureSecret = (env) => env.SESSION_SECRET || 'dev-only-secret-change-me-in-production-please-1234567890';
+const ensureSecret = (env) => sessionSecret(env);
 
 // Build the OAuth consent URL the admin clicks.
 export function buildAuthURL(env, redirectURI, state) {

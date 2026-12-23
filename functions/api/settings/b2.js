@@ -15,6 +15,7 @@ import { requireAdmin } from '../../lib/guard.js';
 import { logAudit } from '../../lib/audit.js';
 import { encryptString } from '../../lib/crypto.js';
 import { b2VerifyConfig, b2Status } from '../../lib/b2.js';
+import { sessionSecret } from '../../lib/secret.js';
 
 async function writeSetting(db, key, value) {
   await db.prepare("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')")
@@ -50,7 +51,7 @@ export const onRequestPost = async ({ request, env }) => {
       return error(`אימות מול Backblaze נכשל: ${err.message || err}`, 400);
     }
 
-    const secret = env.SESSION_SECRET || 'dev-only-secret-change-me-in-production-please-1234567890';
+    const secret = sessionSecret(env);
     const encId = await encryptString(keyId, secret);
     const encKey = await encryptString(applicationKey, secret);
     await writeSetting(db, 'b2_key_id_enc', encId.ciphertext);

@@ -84,6 +84,7 @@ For local OAuth to work, set the Google credentials in a `.dev.vars` file (Wrang
 ```bash
 # .dev.vars
 SESSION_SECRET=any-random-string-for-local
+INITIAL_ADMIN_PASSWORD=any-temporary-password-for-first-login
 GOOGLE_CLIENT_ID=...your-client-id...
 GOOGLE_CLIENT_SECRET=...your-client-secret...
 ```

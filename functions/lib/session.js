@@ -3,6 +3,7 @@
 
 import { signToken, verifyToken, randomToken } from './crypto.js';
 import { uid, clientIP, userAgent } from './util.js';
+import { sessionSecret } from './secret.js';
 
 const COOKIE_NAME = 'vaad_session';
 
@@ -46,9 +47,7 @@ export function readCookie(request, env) {
 }
 
 async function ensureSecret(env) {
-  if (env.SESSION_SECRET) return env.SESSION_SECRET;
-  // Local fallback. In production, deployer must set SESSION_SECRET via wrangler.
-  return 'dev-only-secret-change-me-in-production-please-1234567890';
+  return sessionSecret(env); // throws MissingSecretError: never sign with a default
 }
 
 export async function createSession(db, { role, apartmentId = null, userLabel, userKind = 'tenant', ownerId = null }, env, request) {

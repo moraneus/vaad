@@ -46,6 +46,9 @@ export async function requireAdmin(env, request) {
 // as well as ownerId because deleting an owner can cascade their
 // session_owner row away and leave an orphaned session whose ownerId reads
 // null while its stored role is still 'admin'.
+// Mirrored client-side as isMasterSession in public/assets/js/doc-export.js to
+// decide whether to show the documents-export button. Keep them in step;
+// test/doc-export.test.js evaluates both against the same fixtures.
 export function isMasterAdmin(sess) {
   return !!sess && sess.role === 'admin' && !sess.apartmentId && !sess.ownerId && sess.userKind !== 'owner';
 }

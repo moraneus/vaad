@@ -3,6 +3,7 @@
 
 import { encryptString, decryptString } from './crypto.js';
 import { verifyTotp, hashBackupCode } from './totp.js';
+import { sessionSecret } from './secret.js';
 
 export async function loadAdmin2FA(db) {
   const row = await db.prepare(
@@ -19,7 +20,7 @@ export async function admin2FAEnabled(db) {
 
 // Save a freshly-set-up 2FA: encrypt the secret, store hashed backup codes.
 export async function saveAdmin2FASetup(db, env, plainSecret, plainBackupCodes) {
-  const { ciphertext, iv } = await encryptString(plainSecret, env.SESSION_SECRET);
+  const { ciphertext, iv } = await encryptString(plainSecret, sessionSecret(env));
   const codes = await Promise.all(
     plainBackupCodes.map(async (c) => ({ hash: await hashBackupCode(c), used_at: null })),
   );
@@ -52,7 +53,7 @@ export async function verifyAdmin2FACode(db, env, userCode) {
 
   // Try TOTP first
   if (row.enc && row.iv) {
-    const secret = await decryptString(row.enc, row.iv, env.SESSION_SECRET).catch(() => null);
+    const secret = await decryptString(row.enc, row.iv, sessionSecret(env)).catch(() => null);
     if (secret && await verifyTotp(secret, userCode)) {
       return { ok: true, type: 'totp' };
     }

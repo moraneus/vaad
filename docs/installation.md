@@ -61,10 +61,11 @@ npx wrangler d1 execute <your-d1-name> --remote --file=./schema.sql
 npx wrangler pages deploy ./public --project-name=<cf-pages-project>     # → outputs production URL
 # Register OAuth client in Google Cloud Console with that URL (see Step 6 below)
 openssl rand -base64 48 | npx wrangler pages secret put SESSION_SECRET    --project-name=<cf-pages-project>
+npx wrangler pages secret put INITIAL_ADMIN_PASSWORD                    --project-name=<cf-pages-project>
 npx wrangler pages secret put GOOGLE_CLIENT_ID                            --project-name=<cf-pages-project>
 npx wrangler pages secret put GOOGLE_CLIENT_SECRET                        --project-name=<cf-pages-project>
 npx wrangler pages deploy ./public --project-name=<cf-pages-project>      # redeploy with secrets
-# Open the URL → log in as admin (1234) → set a real password when prompted → connect Drive → fill in settings
+# Open the URL → log in as admin (with INITIAL_ADMIN_PASSWORD) → set a real password when prompted → connect Drive → fill in settings
 ```
 
 If anything in the above is unfamiliar, follow the detailed walkthrough below.
@@ -267,13 +268,34 @@ Cloudflare secrets are encrypted environment variables only the runtime can read
 
 #### 7.1 SESSION_SECRET
 
-Used to sign session cookies *and* to encrypt the Drive refresh token + 2FA TOTP secret + admin-stashed passwords at rest. Must be long and random.
+Used to sign session cookies *and* to encrypt the Drive refresh token + 2FA TOTP secret + admin-stashed passwords at rest. Must be long and random. **Required**: with no `SESSION_SECRET` the app refuses every API request with a 500 instead of falling back to a default.
 
 ```bash
 openssl rand -base64 48 | npx wrangler pages secret put SESSION_SECRET --project-name=<cf-pages-project>
 ```
 
 > ⚠️ Do not reuse across environments. Do not commit. Rotating it logs everyone out, invalidates the encrypted Drive refresh token (you'll have to reconnect Drive), and invalidates stashed passwords (admin would need to reset them).
+
+#### 7.1b INITIAL_ADMIN_PASSWORD
+
+The one-time password for the **first** admin login on a fresh install. There is no built-in default: until this secret is set, the admin login refuses every password. Pick something random and temporary; you replace it with your real password on the first screen after signing in, and it stops working at that point.
+
+```bash
+npx wrangler pages secret put INITIAL_ADMIN_PASSWORD --project-name=<cf-pages-project>
+```
+
+> You only need it for a fresh install (or after the reset in the optional-setup guide). You can delete it once your real admin password is set.
+
+#### 7.5 URL_PREFIX (optional)
+
+Hides the app behind a random path such as `https://<cf-pages-project>.pages.dev/<prefix>/` so scanners do not find a login page at the root. Skip it if you do not want this; leaving it unset keeps everything at `/`. It is camouflage, **not** a security boundary: the prefix is stored in browser history, in shared links and in `Referer` headers. The Google OAuth redirect URIs from Step 6 and the cron Worker are unaffected (those routes stay at the root). Full details, how to rotate it and how to switch it off again: [Secret URL prefix](optional-setup.md#secret-url-prefix-optional-camouflage).
+
+```bash
+openssl rand -hex 16        # use the output as the value
+npx wrangler pages secret put URL_PREFIX --project-name=<cf-pages-project>
+```
+
+Clearing the secret (and redeploying) restores serving at the root. Changing or clearing it takes effect only after a redeploy.
 
 #### 7.2 GOOGLE_CLIENT_ID
 
@@ -303,14 +325,14 @@ Pages Functions only see secrets after a fresh deployment.
 ```bash
 npx wrangler pages secret list --project-name=<cf-pages-project>
 ```
-should list `SESSION_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`.
+should list `SESSION_SECRET`, `INITIAL_ADMIN_PASSWORD`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`.
 
 ### Step 8 — First login
 
 1. Open `https://<cf-pages-project>.pages.dev` in your browser.
 2. On the login screen, switch to the **מנהל** (Admin) tab.
-3. The bootstrap password is `1234`. Click **התחברות** (Login).
-4. You are taken to a **set password** screen. Choose a real admin password now; the rest of the admin area stays closed until you do, and `1234` stops working once you have. This needs no current password and no Google account, so it works on a fresh deploy without Google OAuth. From then on, changing the password in Settings requires a verified Google recovery account (Step 8.5).
+3. Enter the value you stored in `INITIAL_ADMIN_PASSWORD` (Step 7.1b). If that secret is not set, the login refuses every password and tells you to set it. Click **התחברות** (Login).
+4. You are taken to a **set password** screen. Choose a real admin password now; the rest of the admin area stays closed until you do, and the initial password stops working once you have. This needs no current password and no Google account, so it works on a fresh deploy without Google OAuth. From then on, changing the password in Settings requires a verified Google recovery account (Step 8.5).
 
 > **Why is identity verification mandatory before changing the password?**
 > If you change the admin password and later forget it, there must be a way to recover. This system uses **Google itself as the recovery channel**: you register a Google account here, and if you ever forget the password, you click "Forgot password?" → "Sign in with Google" → if Google authenticates the same account → you're allowed to set a new password. **No email is ever sent**, so this works on day one without Resend, without a verified domain.

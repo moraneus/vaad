@@ -8,7 +8,7 @@
 //           sessions get role='admin' if the apartment is in apartment_admins.
 
 import { json, error, readJSON, pickStr, clientIP } from '../../lib/util.js';
-import { verifyPassword } from '../../lib/crypto.js';
+import { verifyPassword, safeEqual } from '../../lib/crypto.js';
 import { createSession, setCookie } from '../../lib/session.js';
 import { logAudit, checkRateLimit, recordFailedAttempt, clearAttempts } from '../../lib/audit.js';
 import { admin2FAEnabled, verifyAdmin2FACode } from '../../lib/admin2fa.js';
@@ -56,17 +56,25 @@ async function loginAdmin({ db, env, request, password, totpCode }) {
   const row = await db.prepare('SELECT password_hash AS h, password_salt AS s, iterations AS i FROM admin_auth WHERE id = 1').first();
   if (!row) return error('המערכת אינה מאותחלת', 500);
 
-  // First install: admin_auth ships with the 'NEEDS_INIT' sentinel and the
-  // published bootstrap password opens a session. The sentinel is NOT consumed
-  // here: the hash of the bootstrap password is never stored, so the master
-  // admin stays on a default until they set a real one (requireAdmin refuses
-  // the admin surface until then; change-password is the way out).
+  // First install: admin_auth ships with the 'NEEDS_INIT' sentinel. The only
+  // password that opens a session is the operator's INITIAL_ADMIN_PASSWORD
+  // secret; there is no built-in default, so when the secret is unset EVERY
+  // password is refused (fail closed). The sentinel is NOT consumed here: the
+  // bootstrap value is never stored as a hash, so the master admin stays in
+  // the must-set-password state until they choose a real one (requireAdmin
+  // refuses the admin surface until then; change-password is the way out).
   const bootstrap = row.h === 'NEEDS_INIT';
   if (bootstrap) {
-    if (password !== '1234') {
+    const initial = env.INITIAL_ADMIN_PASSWORD;
+    if (typeof initial !== 'string' || initial.length === 0) {
+      await recordFailedAttempt(db, request, bucket);
+      await logAudit(db, request, { event: 'login_failed', role: 'admin', userLabel: 'מנהל', success: false, meta: { reason: 'initial_password_unset' } });
+      return error('ההתקנה טרם הושלמה: יש להגדיר את הסוד INITIAL_ADMIN_PASSWORD ב-Cloudflare Pages, לפרוס מחדש ולנסות שוב.', 403, { reason: 'initial_password_unset' });
+    }
+    if (!safeEqual(password, initial)) {
       await recordFailedAttempt(db, request, bucket);
       await logAudit(db, request, { event: 'login_failed', role: 'admin', userLabel: 'מנהל', success: false, meta: { reason: 'init_needed' } });
-      return error('סיסמת מנהל שגויה. בהתקנה חדשה יש להשתמש בסיסמה הראשונית המתועדת במדריך ההתקנה.', 401);
+      return error('סיסמת מנהל שגויה. בהתקנה חדשה יש להשתמש בסיסמה שהוגדרה בסוד INITIAL_ADMIN_PASSWORD.', 401);
     }
   } else {
     const ok = await verifyPassword(password, row.h, row.s, row.i);

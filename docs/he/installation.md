@@ -57,10 +57,11 @@ npx wrangler d1 execute <your-d1-name> --remote --file=./schema.sql
 npx wrangler pages deploy ./public --project-name=<cf-pages-project>
 # רישום OAuth ב-Google Cloud Console עם ה-URL (ראה שלב 6 למטה)
 openssl rand -base64 48 | npx wrangler pages secret put SESSION_SECRET    --project-name=<cf-pages-project>
+npx wrangler pages secret put INITIAL_ADMIN_PASSWORD                    --project-name=<cf-pages-project>
 npx wrangler pages secret put GOOGLE_CLIENT_ID                            --project-name=<cf-pages-project>
 npx wrangler pages secret put GOOGLE_CLIENT_SECRET                        --project-name=<cf-pages-project>
 npx wrangler pages deploy ./public --project-name=<cf-pages-project>
-# פתיחת ה-URL → כניסה כמנהל (1234) → שינוי סיסמה → חיבור Drive → מילוי הגדרות
+# פתיחת ה-URL → כניסה כמנהל (עם INITIAL_ADMIN_PASSWORD) → שינוי סיסמה → חיבור Drive → מילוי הגדרות
 ```
 
 ---
@@ -182,6 +183,8 @@ https://console.cloud.google.com → **New Project** → תן שם → **Create*
 
 ```bash
 openssl rand -base64 48 | npx wrangler pages secret put SESSION_SECRET --project-name=<cf-pages-project>
+# סיסמה זמנית לכניסת המנהל הראשונה (אין ברירת מחדל; כשהסוד לא מוגדר כל סיסמה נדחית).
+npx wrangler pages secret put INITIAL_ADMIN_PASSWORD --project-name=<cf-pages-project>
 npx wrangler pages secret put GOOGLE_CLIENT_ID --project-name=<cf-pages-project>
 # הדבק את ה-Client ID
 npx wrangler pages secret put GOOGLE_CLIENT_SECRET --project-name=<cf-pages-project>
@@ -189,13 +192,22 @@ npx wrangler pages secret put GOOGLE_CLIENT_SECRET --project-name=<cf-pages-proj
 npx wrangler pages deploy ./public --project-name=<cf-pages-project>
 ```
 
+> `SESSION_SECRET` חובה: בלעדיו השרת דוחה כל בקשת API בשגיאה 500 ואינו משתמש בערך ברירת מחדל. `INITIAL_ADMIN_PASSWORD` נדרש רק בהתקנה חדשה; לאחר שנקבעה סיסמת מנהל אמיתית אפשר למחוק אותו.
+
 > ⚠️ סיבוב `SESSION_SECRET` מנתק את כל הסשנים, פוסל את ה-refresh token של Drive (תצטרך לחבר מחדש), ומבטל את כל הסיסמאות במלאי.
+
+> **אופציונלי: `URL_PREFIX`.** מסתיר את האפליקציה מאחורי נתיב אקראי כמו `https://<cf-pages-project>.pages.dev/<prefix>/` כדי שסורקים לא ימצאו מסך כניסה בשורש. ללא הגדרה הכול נשאר ב-`/`. זו הסוואה ו**לא** גבול אבטחה: הקידומת נשמרת בהיסטוריית הדפדפן, בקישורים משותפים ובכותרות `Referer`. כתובות ה-OAuth של Google משלב 6 וה-Worker של ה-cron אינם מושפעים (הנתיבים האלה נשארים בשורש). מחיקת הסוד ופריסה מחדש מחזירות את השירות לשורש. פרטים מלאים: [קידומת URL סודית](optional-setup.md#קידומת-url-סודית-הסוואה-אופציונלית).
+
+```bash
+openssl rand -hex 16        # השתמש בפלט כערך
+npx wrangler pages secret put URL_PREFIX --project-name=<cf-pages-project>
+```
 
 ### שלב 8 — כניסה ראשונה
 
 1. פתח `https://<cf-pages-project>.pages.dev` בדפדפן.
 2. עבור ללשונית **מנהל**.
-3. סיסמת ברירת המחדל: `1234`.
+3. הזן את הערך ששמרת ב-`INITIAL_ADMIN_PASSWORD` (שלב 7, הסוד `INITIAL_ADMIN_PASSWORD`). אם הסוד לא מוגדר, כל סיסמה נדחית.
 4. שים לב — כפתור *שינוי סיסמת מנהל* חסום עד שתאמת חשבון Google לשחזור (שלב 8.5).
 
 ### שלב 8.5 — אימות זהות עם Google (חובה)
@@ -212,7 +224,7 @@ npx wrangler pages deploy ./public --project-name=<cf-pages-project>
 
 ### שלב 9.5 — שינוי סיסמת מנהל (חובה)
 
-**הגדרות → אבטחה וסיסמאות → שינוי סיסמת מנהל** → סיסמה נוכחית `1234` ובחר חדשה (לפחות 4 תווים).
+**הגדרות → אבטחה וסיסמאות → שינוי סיסמת מנהל** → סיסמה נוכחית ובחר חדשה (לפחות 4 תווים).
 
 אם תשכח את הסיסמה: **שכחת סיסמה?** במסך הכניסה → התחברות עם Google → סיסמה חדשה.
 

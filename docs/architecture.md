@@ -43,7 +43,7 @@
 
 There are three effective roles, all derived from the `sessions.role` field on the server. The role is **re-evaluated on every request** based on the current `apartment_admins` membership — granting or revoking apartment-admin takes effect immediately for live sessions, no re-login needed.
 
-- **Master admin** — signs in via the global admin password (default `1234` on first install). Full access to everything in the system.
+- **Master admin** — signs in via the global admin password (first login uses the `INITIAL_ADMIN_PASSWORD` secret; there is no built-in default). Full access to everything in the system.
 - **Apartment admin** — an apartment promoted to admin by an existing admin (Settings → Tenant passwords → "Make admin"). Signs in with the apartment's own password and gets the same privileges as the master admin. The role applies to **both** the renter and owner sessions for that apartment, and propagates to first-class owners whose linked apartments are admin.
 - **Tenant (resident)** — read-only access to dashboard, income, expenses, reports, the About tab, and the option to download receipts for their own apartment. Tenants can change their own password but cannot modify any data.
 

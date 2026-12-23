@@ -157,6 +157,27 @@ curl -X POST -H "x-cron-secret: <YOUR_CRON_SECRET>" \
 
 > **Without the Cron Worker**, both jobs are still manual: the admin clicks **Send monthly report** each month from Settings, and they manually edit `endDate` on monthly expenses (or extend it well into the future) instead of relying on auto-extend.
 
+## Secret URL prefix (optional camouflage)
+
+Out of the box the app answers at the root of your domain, so anyone who finds the address (or a scanner sweeping `*.pages.dev`) sees a login page. Setting the `URL_PREFIX` secret moves the app to `https://<your-domain>/<prefix>/`, and every other path returns a bare, empty `404`.
+
+```bash
+# Pick something long and random (letters, digits, '-', '_', '.', '~' only):
+openssl rand -hex 16
+# Set it as a secret, then redeploy so the new value is picked up:
+npx wrangler pages secret put URL_PREFIX --project-name=<cf-pages-project>
+```
+
+Then bookmark `https://<your-domain>/<prefix>/` and give residents that link. Opening `/<prefix>` without the trailing slash redirects to the slash form.
+
+- **Unset means "serve at the root".** To switch the prefix off, delete the secret (`npx wrangler pages secret delete URL_PREFIX --project-name=<cf-pages-project>`) and redeploy; the app is back at `/`. This is deliberate: a cleared or mistyped secret must never lock the building out. A value that is empty, contains a `/`, a space or any character outside `A-Z a-z 0-9 - _ . ~`, or is exactly `api` is ignored and treated as unset.
+- **Rotating (for example after the link leaked)** takes two steps, and the second is mandatory: set the new value (`npx wrangler pages secret put URL_PREFIX --project-name=<cf-pages-project>`), then **redeploy**. Cloudflare Pages applies secret and variable changes only to new deployments, so editing the value in the dashboard alone does not change what the live site accepts until the next deploy. Once the new deployment is live the old link stops working at once (old gate cookies are rejected too); hand out the new link. Do not rely on changing it "from the dashboard only" in an emergency.
+- If `URL_PREFIX` is set but `SESSION_SECRET` is missing, every request returns the empty `404` (the app is not served).
+- **Four routes stay at the root** even when the prefix is set, because Google or an external scheduler calls them at a fixed address: `/api/auth/identity-callback` and `/api/drive/auth-callback` (the redirect URIs registered in Google Cloud Console, which therefore do not change) and `/api/admin/auto-extend-monthly-cron` and `/api/admin/monthly-report-cron` (called by the cron Worker with the `x-cron-secret` header; its `APP_URL` stays the plain domain). They also answer under `/<prefix>/...` if a caller uses that form.
+- When you load the app, the server also sets a session cookie (`vaad_gate`, HttpOnly, valid one year and refreshed on every load; it holds an HMAC, never the prefix) that lets your browser reach `/api/...`. A request to `/api/...` without it gets the same empty `404`.
+
+> **Warning: this is camouflage, not a security boundary.** A random URL keeps casual scanners and bots from finding the login page, nothing more. The prefix is stored in browser history, appears in any link you share, and is sent in the `Referer` header to other pages on the same site. Anyone who learns it sees exactly what an unprefixed install shows everyone. Passwords, 2FA and the read-only tenant role remain the actual protection.
+
 ## Password recovery (master admin AND every apartment / owner)
 
 The recovery system is **per-user**, not shared:
@@ -208,7 +229,7 @@ npx wrangler d1 execute <your-d1-name> --remote --command \
   "UPDATE admin_auth SET password_hash = 'NEEDS_INIT', password_salt = 'NEEDS_INIT' WHERE id = 1"
 ```
 
-After running this, log in with the bootstrap password `1234`. You are taken straight to a **set password** screen: choose a new password there, no current password and no Google account needed. Until you do, the rest of the admin area refuses every request. **Then** re-verify a recovery account in Settings (the order matters: Settings is not reachable until the new password is set).
+After running this, log in with the value of your `INITIAL_ADMIN_PASSWORD` secret (set it first if it is gone; with it unset, every password is refused). You are taken straight to a **set password** screen: choose a new password there, no current password and no Google account needed. Until you do, the rest of the admin area refuses every request. **Then** re-verify a recovery account in Settings (the order matters: Settings is not reachable until the new password is set).
 
 ### If a tenant can't recover their apartment password
 

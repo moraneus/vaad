@@ -12,9 +12,10 @@
 //     no FKs from this table since scope is polymorphic).
 
 import { encryptString, decryptString } from './crypto.js';
+import { sessionSecret } from './secret.js';
 
 function ensureSecret(env) {
-  return env.SESSION_SECRET || 'dev-only-secret-change-me-in-production-please-1234567890';
+  return sessionSecret(env);
 }
 
 export async function stashPassword(db, env, scope, scopeId, plaintext) {

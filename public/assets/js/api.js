@@ -9,6 +9,27 @@ const opts = (method, body, isForm = false) => ({
   body: body == null ? undefined : (isForm ? body : JSON.stringify(body)),
 });
 
+// A bare 404 on an /api path means the gate cookie is missing or stale: with a
+// secret URL prefix the middleware answers that way, while every real handler
+// error is JSON. Reload the prefixed page once to re-issue the cookie, then say
+// plainly what to do rather than leaving a half-rendered screen. Exported so
+// callers that need a non-JSON response (the documents ZIP export) get the same
+// healing instead of showing a bare "HTTP 404".
+export async function healGate404(res, data = null) {
+  if (res.status !== 404 || data != null) return;
+  if (res.headers.get('content-type')?.includes('application/json')) return;
+  const KEY = 'vaad_gate_reload';
+  const last = Number(sessionStorage.getItem(KEY) || 0);
+  if (Date.now() - last > 30000) {
+    sessionStorage.setItem(KEY, String(Date.now()));
+    location.reload();
+    await new Promise(() => {}); // page is reloading; never resolve
+  }
+  const err = new Error('החיבור למערכת פג. פתח שוב את הקישור השמור של המערכת (עם הכתובת המלאה) ונסה שוב.');
+  err.status = 404;
+  throw err;
+}
+
 async function call(path, init) {
   const res = await fetch(path, init);
   let data = null;
@@ -16,6 +37,11 @@ async function call(path, init) {
     try { data = await res.json(); } catch { /* ignore */ }
   }
   if (!res.ok) {
+    // With a secret URL prefix, an /api request that lacks the gate cookie gets
+    // a bare 404 (empty, non-JSON); real handler errors are always JSON. Heal
+    // by reloading the prefixed page once (re-issues the cookie), otherwise say
+    // plainly what to do instead of leaving a half-rendered screen.
+    await healGate404(res, data);
     const err = new Error(data?.error || `שגיאה (${res.status})`);
     err.status = res.status;
     err.data = data;

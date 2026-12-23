@@ -15,8 +15,9 @@
 //     delete (B2 delete requires both pieces). No new column needed.
 
 import { decryptString } from './crypto.js';
+import { sessionSecret } from './secret.js';
 
-const ensureSecret = (env) => env.SESSION_SECRET || 'dev-only-secret-change-me-in-production-please-1234567890';
+const ensureSecret = (env) => sessionSecret(env);
 
 // Decrypting the credentials means deriving an AES key from SESSION_SECRET
 // via PBKDF2 at 100,000 iterations — about 12 ms, twice per call. One

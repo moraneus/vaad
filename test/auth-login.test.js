@@ -741,15 +741,16 @@ function bootDB({ stored = 'NEEDS_INIT', salt = 'NEEDS_INIT', iterations = 1, re
   };
 }
 const adminAuthWrites = (db) => db.statements.filter((s) => /UPDATE\s+admin_auth\s+SET\s+password_hash/i.test(s.sql));
-const BOOT_ENV = (db) => ({ DB: db, SESSION_SECRET: SECRET, PBKDF2_ITERATIONS: '1000' });
+const BOOT_INITIAL = 'Init-Pass-9!';
+const BOOT_ENV = (db) => ({ DB: db, SESSION_SECRET: SECRET, PBKDF2_ITERATIONS: '1000', INITIAL_ADMIN_PASSWORD: BOOT_INITIAL });
 async function cookieFor(db) {
   const minted = await createSession(sessionDB(null), { role: 'admin', userLabel: 'x' }, BOOT_ENV(db), new Request('https://x.test/'));
   return `vaad_session=${minted.token}`;
 }
-async function bootLogin(db, password) {
+async function bootLogin(db, password, env = BOOT_ENV(db)) {
   return onRequestPost({
     request: new Request('https://x.test/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'admin', password }) }),
-    env: BOOT_ENV(db),
+    env,
   });
 }
 async function bootChange(db, body) {
@@ -762,9 +763,9 @@ async function bootGuard(db) {
   return requireAdmin(BOOT_ENV(db), new Request('https://x.test/', { headers: { cookie: await cookieFor(db) } }));
 }
 
-test('bootstrap login accepts 1234, flags mustSetPassword and does NOT store a hash', async () => {
+test('bootstrap login accepts INITIAL_ADMIN_PASSWORD, flags mustSetPassword and does NOT store a hash', async () => {
   const db = bootDB();
-  const res = await bootLogin(db, '1234');
+  const res = await bootLogin(db, BOOT_INITIAL);
   assert.equal(res.status, 200);
   assert.equal((await res.json()).mustSetPassword, true);
   assert.equal(adminAuthWrites(db).length, 0, 'sentinel must survive');
@@ -772,14 +773,43 @@ test('bootstrap login accepts 1234, flags mustSetPassword and does NOT store a h
   assert.ok(db.statements.some((s) => /INSERT INTO sessions/i.test(s.sql)), 'a session is created');
 });
 
-test('bootstrap login with a wrong password is 401 and does not name the temporary password', async () => {
-  const res = await bootLogin(bootDB(), 'nope');
+test('bootstrap login with a wrong password is 401, names no password, and records a failed attempt', async () => {
+  const db = bootDB();
+  const res = await bootLogin(db, 'nope');
   assert.equal(res.status, 401);
-  assert.ok(!/1234/.test((await res.json()).error));
+  const msg = (await res.json()).error;
+  assert.ok(!/1234/.test(msg) && !msg.includes(BOOT_INITIAL));
+  assert.ok(db.statements.some((s) => /login_attempts|failed/i.test(s.sql) && /INSERT|UPDATE/i.test(s.sql)), 'failed attempt recorded');
+  assert.equal(adminAuthWrites(db).length, 0);
+  assert.ok(!db.statements.some((s) => /INSERT INTO sessions/i.test(s.sql)), 'no session opened');
+});
+
+test('bootstrap login REFUSES 1234 outright, even when it is what INITIAL_ADMIN_PASSWORD is not', async () => {
+  const db = bootDB();
+  const res = await bootLogin(db, '1234');
+  assert.equal(res.status, 401);
+  assert.ok(!db.statements.some((s) => /INSERT INTO sessions/i.test(s.sql)));
+  assert.ok(!res.headers.get('set-cookie'));
+});
+
+test('bootstrap login with INITIAL_ADMIN_PASSWORD unset refuses EVERY password (fail closed)', async () => {
+  for (const pw of ['1234', BOOT_INITIAL, 'undefined', 'x']) {
+    for (const initial of [undefined, '']) {
+      const db = bootDB();
+      const res = await bootLogin(db, pw, { ...BOOT_ENV(db), INITIAL_ADMIN_PASSWORD: initial });
+      assert.ok(res.status >= 400, `refused ${JSON.stringify(pw)} / ${JSON.stringify(initial)}`);
+      assert.ok(!res.headers.get('set-cookie'));
+      assert.ok(!db.statements.some((s) => /INSERT INTO sessions/i.test(s.sql)), 'no session');
+      assert.ok(db.statements.some((s) => /login_attempts|failed/i.test(s.sql) && /INSERT|UPDATE/i.test(s.sql)), 'failed attempt recorded');
+      assert.match((await res.json()).error, /INITIAL_ADMIN_PASSWORD/, 'tells the operator which secret to set');
+    }
+  }
+});
+
+test('no default credential literal anywhere in the login handler', () => {
   const src = readFileSync(join(ROOT, 'functions/api/auth/login.js'), 'utf8');
-  const i = src.indexOf("'NEEDS_INIT'"), j = src.indexOf('2FA gate', i);
-  assert.ok(i >= 0 && j > i, 'anchors found');
-  assert.ok(!/1234/.test(src.slice(i, j).replace(/password !== '1234'/, '')), 'no 1234 in the refusal text');
+  assert.ok(!/1234/.test(src));
+  assert.ok(/safeEqual\(/.test(src) && !/password !==/.test(src), 'constant-time compare');
 });
 
 test('a normal login with a real password carries no mustSetPassword', async () => {
@@ -832,16 +862,16 @@ test('change-password sets the first admin password with no currentPassword and 
   assert.notEqual(db.auth.h, 'NEEDS_INIT');
 });
 
-test('full bootstrap: 1234 login -> blocked -> set password -> admin surface opens -> login with new password', async () => {
+test('full bootstrap: initial-password login -> blocked -> set password -> admin surface opens -> login with new password', async () => {
   const db = bootDB();
-  assert.equal((await bootLogin(db, '1234')).status, 200);
+  assert.equal((await bootLogin(db, BOOT_INITIAL)).status, 200);
   assert.equal((await bootGuard(db)).error.status, 403);
   assert.equal((await bootChange(db, { kind: 'admin', newPassword: 'Hunter2!x' })).status, 200);
   assert.ok(!(await bootGuard(db)).error, 'guard opens after the change');
   const again = await bootLogin(db, 'Hunter2!x');
   assert.equal(again.status, 200);
   assert.ok(!(await again.json()).mustSetPassword);
-  assert.equal((await bootLogin(db, '1234')).status, 401, '1234 no longer works');
+  assert.equal((await bootLogin(db, BOOT_INITIAL)).status, 401, 'the initial password no longer works once a real one is set');
 });
 
 test('bootstrap change still enforces the password policy', async () => {
@@ -928,7 +958,7 @@ function realDB() {
   return db;
 }
 const sessionIds = (db) => db.sqlite.prepare('SELECT id FROM sessions ORDER BY id').all().map((r) => r.id);
-async function realLogin(db, password = '1234') {
+async function realLogin(db, password = BOOT_INITIAL) {
   const res = await bootLogin(db, password);
   const cookie = res.headers.get('set-cookie').split(';')[0];
   return { res, cookie };
@@ -1148,3 +1178,63 @@ for (const [name, sess, seed] of [
     assert.match(deniedAudits(db)[0].meta, /scope_master_session_mismatch/);
   });
 }
+
+// ---- no default SESSION_SECRET ----
+import { createSession as mkSession, loadSession as ldSession } from '../functions/lib/session.js';
+import { onRequest as middleware } from '../functions/_middleware.js';
+import { stashPassword } from '../functions/lib/password-stash.js';
+
+test('createSession and loadSession refuse when SESSION_SECRET is missing (nothing is signed)', async () => {
+  const db = bootDB();
+  for (const env of [{ DB: db }, { DB: db, SESSION_SECRET: '' }]) {
+    await assert.rejects(mkSession(db, { role: 'admin', userLabel: 'x' }, env, new Request('https://x.test/')), /SESSION_SECRET/);
+    const req = new Request('https://x.test/', { headers: { cookie: 'vaad_session=anything.sig' } });
+    await assert.rejects(ldSession(db, req, env), /SESSION_SECRET/);
+  }
+  await assert.rejects(stashPassword(db, { DB: db }, 'apt', 'a', 'pw'), /SESSION_SECRET/);
+});
+
+test('a login on an instance without SESSION_SECRET is a clean 500, no cookie, no stack', async () => {
+  const db = bootDB();
+  const res = await middleware({
+    request: new Request('https://x.test/api/auth/login', { method: 'POST', body: '{}' }),
+    env: { DB: db, INITIAL_ADMIN_PASSWORD: BOOT_INITIAL },
+    next: () => onRequestPost({ request: new Request('https://x.test/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'admin', password: BOOT_INITIAL }) }), env: { DB: db, INITIAL_ADMIN_PASSWORD: BOOT_INITIAL } }),
+  });
+  assert.equal(res.status, 500);
+  assert.ok(!res.headers.get('set-cookie'));
+  const body = await res.json();
+  assert.match(body.error, /SESSION_SECRET/);
+  assert.ok(!/\bat \S+ \(|\.js:\d+/.test(JSON.stringify(body)), 'no stack trace');
+});
+
+test('middleware turns a thrown MissingSecretError (secret deleted mid-flight) into the same clean 500', async () => {
+  const db = bootDB();
+  const res = await middleware({
+    request: new Request('https://x.test/api/anything'),
+    env: { DB: db, SESSION_SECRET: 's' },
+    next: () => mkSession(db, { role: 'admin', userLabel: 'x' }, { DB: db }, new Request('https://x.test/')),
+  });
+  assert.equal(res.status, 500);
+  assert.match((await res.json()).error, /SESSION_SECRET/);
+});
+
+test('the published fallback constant exists nowhere under functions/ or demo/functions/', () => {
+  const walk = (d) => readdirSync(d).flatMap((n) => { const p = join(d, n); return statSync(p).isDirectory() ? walk(p) : [p]; });
+  for (const root of ['functions', 'demo/functions']) {
+    for (const f of walk(join(ROOT, root)).filter((p) => p.endsWith('.js'))) {
+      assert.ok(!/dev-only-secret/.test(readFileSync(f, 'utf8')), `${f} has no fallback secret`);
+    }
+  }
+});
+
+test('i18n files name no password in either adminHint key, and login.js renders no admin hint', () => {
+  for (const f of ['public/assets/js/i18n.js', 'demo/public/assets/js/i18n.js']) {
+    const lines = readFileSync(join(ROOT, f), 'utf8').split('\n').filter((l) => /adminHint/.test(l));
+    assert.ok(lines.length >= 2, `${f}: settings.password.adminHint present in both languages`);
+    for (const l of lines) assert.ok(!/1234/.test(l), `${f}: ${l}`);
+  }
+  for (const f of ['public/assets/js/views/login.js', 'demo/public/assets/js/views/login.js']) {
+    assert.ok(!/login\.adminHint/.test(readFileSync(join(ROOT, f), 'utf8')), `${f}: no empty hint element`);
+  }
+});

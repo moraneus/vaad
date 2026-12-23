@@ -60,6 +60,7 @@ curl -X POST -H "x-cron-secret: <YOUR_CRON_SECRET>" \
 ```bash
 # .dev.vars
 SESSION_SECRET=any-random-string-for-local
+INITIAL_ADMIN_PASSWORD=any-temporary-password-for-first-login
 GOOGLE_CLIENT_ID=...your-client-id...
 GOOGLE_CLIENT_SECRET=...your-client-secret...
 ```
