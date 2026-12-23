@@ -85,7 +85,9 @@ const respond = async (ctx, gate) => {
   }
 };
 
-async function handleCallback({ request, env }, gate) {
+// `exchange` is the only network dependency; tests inject a stub returning a
+// verified email. Production (onRequestGet -> respond) never passes it.
+export async function handleCallback({ request, env }, gate, exchange = exchangeAndFetchEmail) {
   const db = env.DB;
   const url = new URL(request.url);
   const code = url.searchParams.get('code');
@@ -119,7 +121,7 @@ async function handleCallback({ request, env }, gate) {
 
   let email;
   try {
-    email = await exchangeAndFetchEmail(env, code, redirectURI);
+    email = await exchange(env, code, redirectURI);
   } catch (e) {
     await logAudit(db, request, { event: 'identity_oauth_failed', role: kind === 'master' ? 'admin' : 'tenant', userLabel: kind === 'master' ? 'מנהל' : `apt:${apartmentId}`, success: false, meta: { purpose, reason: String(e.message || e).slice(0, 200) } });
     return html(500, `אימות נכשל: ${escapeHtml(e.message || 'שגיאה לא ידועה')}`);

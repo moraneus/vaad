@@ -251,8 +251,8 @@ test('replaying a consumed state is refused even with the right nonce', async ()
 test('the nonce is checked before the token exchange, and selected from the row', () => {
   const dir = dirname(fileURLToPath(import.meta.url));
   const src = readFileSync(join(dir, '../functions/api/auth/identity-callback.js'), 'utf8');
-  const start = src.indexOf('async function handleCallback');
-  const end = src.indexOf('exchangeAndFetchEmail(env, code', start);
+  const start = src.indexOf('function handleCallback');
+  const end = src.indexOf('await exchange(env, code', start);
   assert.ok(start > -1 && end > start, 'anchors found');
   const slice = src.slice(start, end);
   assert.match(slice, /SELECT[^']*\bnonce\b[^']*FROM identity_oauth_state/, 'nonce is selected');
@@ -1090,3 +1090,61 @@ test('the bootstrap writes are one atomic batch: a failing statement rolls all o
   assert.equal(sessionIds(db).length, 2, 'eviction rolled back');
   void b;
 });
+
+// ---- identity-callback: kind === 'master' register branch (real SQL) ----
+// The only route back to a changeable admin password after a break-glass:
+// change-password's non-bootstrap path refuses unless admin_recovery.email is
+// set. Network exchange is injected (3rd arg of handleCallback).
+import { handleCallback } from '../functions/api/auth/identity-callback.js';
+
+async function masterCallback(db, sessOpts, { purpose = 'register', seed } = {}) {
+  if (seed) db.sqlite.exec(seed);
+  const env = BOOT_ENV(db);
+  const minted = await createSession(db, sessOpts, env, new Request('https://x.test/'));
+  db.sqlite.exec(`INSERT INTO identity_oauth_state (state, purpose, scope, nonce) VALUES ('st1', '${purpose}', 'master', 'n1')`);
+  const request = new Request('https://x.test/api/auth/identity-callback?code=c&state=st1', {
+    headers: { cookie: `vaad_session=${minted.token}; vaad_oauth_nonce_st1=n1` },
+  });
+  let exchanged = 0;
+  const res = await handleCallback({ request, env }, { passed: false }, async () => { exchanged++; return 'verified@example.com'; });
+  return { res, exchanged, body: await res.text() };
+}
+const recoveryRows = (db) => db.sqlite.prepare('SELECT * FROM admin_recovery').all();
+const deniedAudits = (db) => db.sqlite.prepare("SELECT * FROM audit_log WHERE event = 'identity_register_denied'").all();
+
+test('master register: a real master admin writes admin_recovery and gets the 200 page', async () => {
+  const db = realDB();
+  const { res, exchanged, body } = await masterCallback(db, { role: 'admin', apartmentId: null, userLabel: 'מנהל', ownerId: null });
+  assert.equal(exchanged, 1, 'injected exchange was used');
+  assert.equal(res.status, 200);
+  assert.match(body, /verified@example\.com/);
+  const rows = recoveryRows(db);
+  assert.equal(rows.length, 1, 'admin_recovery written');
+  assert.equal(rows[0].email, 'verified@example.com');
+  assert.ok(rows[0].verified_at, 'verified_at set');
+  assert.equal(deniedAudits(db).length, 0);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE event = 'identity_registered' AND success = 1").get().n, 1);
+});
+
+test('master register: replace purpose also writes (and overwrites) admin_recovery', async () => {
+  const db = realDB();
+  db.sqlite.exec("INSERT INTO admin_recovery (id, email, verified_at, updated_at) VALUES (1, 'old@example.com', datetime('now'), datetime('now'))");
+  const { res } = await masterCallback(db, { role: 'admin', userLabel: 'מנהל' }, { purpose: 'replace' });
+  assert.equal(res.status, 200);
+  assert.equal(recoveryRows(db)[0].email, 'verified@example.com');
+});
+
+for (const [name, sess, seed] of [
+  ['owner-admin', { role: 'admin', apartmentId: null, ownerId: 'own-1', userKind: 'owner', userLabel: 'o' }, "INSERT INTO owners (id, name) VALUES ('own-1','O'); INSERT INTO owner_admins (owner_id) VALUES ('own-1')"],
+  ['apartment-admin', { role: 'admin', apartmentId: 'apt-1', userLabel: 'a' }, "INSERT INTO apartments (id, number) VALUES ('apt-1','1'); INSERT INTO apartment_admins (apartment_id) VALUES ('apt-1')"],
+  ['orphaned owner session (ownerId null, userKind owner)', { role: 'admin', apartmentId: null, ownerId: null, userKind: 'owner', userLabel: 'o' }],
+]) {
+  test(`master register: ${name} is refused with 403 + audit and writes nothing`, async () => {
+    const db = realDB();
+    const { res } = await masterCallback(db, sess, { seed });
+    assert.equal(res.status, 403);
+    assert.equal(recoveryRows(db).length, 0, 'no admin_recovery write');
+    assert.equal(deniedAudits(db).length, 1, 'identity_register_denied logged');
+    assert.match(deniedAudits(db)[0].meta, /scope_master_session_mismatch/);
+  });
+}
