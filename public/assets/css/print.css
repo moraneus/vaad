@@ -43,3 +43,86 @@ body { background: #fff !important; }
 
 /* Committee log: supplier contact, amount and notes stay off the handout. */
 .screen-only { display: none !important; }
+
+/* The exported report (views/report-document.js). Colours carry meaning, so
+   they must survive the browser's ink-saving default. */
+.report-doc {
+  display: block !important; /* the view emits it with inline display:none */
+  color: #17202e;
+  font-size: 10.5pt;
+  line-height: 1.45;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+.app-main:has(.report-doc) .page-header { display: none !important; } /* it has its own */
+.report-doc i { font-style: normal; }
+.rd-dim { color: #5b6677; }
+.rd-pre { white-space: pre-wrap; }
+.rd-nowrap { white-space: nowrap; }
+
+.rd-head {
+  display: flex; justify-content: space-between; align-items: flex-end; gap: 16px;
+  background: #1f4068; color: #fff; border-radius: 10px; padding: 18px 20px;
+}
+.rd-head h1 { font-size: 22pt; line-height: 1.15; margin: 2px 0; color: #fff; }
+.rd-head__kind { font-size: 10pt; color: #e6cf9f; font-weight: 600; }
+.rd-head__period { display: flex; flex-direction: column; text-align: end; font-size: 9pt; }
+.rd-head__period strong { font-size: 14pt; white-space: nowrap; }
+
+.rd-tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 0 4px; }
+.rd-tile { border: 1px solid #d9dfe8; border-radius: 8px; padding: 9px 12px; break-inside: avoid; }
+.rd-tile__label { font-size: 9pt; color: #5b6677; }
+.rd-tile__value { font-size: 17pt; font-weight: 700; line-height: 1.25; }
+.rd-tile__hint { font-size: 8.5pt; color: #5b6677; }
+.rd-tile--alert { background: #fdf1f0; border-color: #e9b9b5; }
+
+.rd-section { margin-top: 18px; }
+.rd-section h2 { font-size: 13pt; color: #1f4068; margin: 0 0 6px; break-after: avoid; }
+.rd-note { font-size: 8.5pt; color: #5b6677; margin: 0 0 6px; break-after: avoid; }
+
+.rd-table { width: 100%; border-collapse: collapse; font-size: 9.5pt; }
+.rd-table th { text-align: start; font-size: 8.5pt; font-weight: 600; color: #42506a; background: #eef2f7; padding: 5px 7px; }
+.rd-table td { padding: 5px 7px; border-bottom: 1px solid #e4e8ee; vertical-align: top; }
+.rd-table tr { break-inside: avoid; }
+.rd-table tfoot { display: table-row-group; } /* totals once, not on every page */
+.rd-table tfoot td { font-weight: 700; border-top: 1.5px solid #1f4068; border-bottom: 0; }
+.rd-table .num, .rd-cat .num { text-align: end; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+.rd-pill { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 8.5pt; font-weight: 600; white-space: nowrap; }
+.rd-pill--ok { background: #e3f4ec; color: #17603f; }
+.rd-pill--owes { background: #fbe3e1; color: #96201a; }
+
+.rd-grid { table-layout: fixed; margin-bottom: 8px; break-inside: avoid; }
+.rd-grid th, .rd-grid td { text-align: center; padding: 4px 1px; font-size: 8pt; border: 1px solid #fff; }
+.rd-grid small { display: block; font-size: 6.5pt; font-weight: 400; }
+.rd-cell--paid { background: #d9efe4; }
+.rd-cell--partial { background: #fbe8bf; }
+.rd-cell--unpaid { background: #f8d3d0; color: #96201a; font-weight: 700; }
+
+.rd-debt { border: 1px solid #e9b9b5; border-radius: 8px; padding: 8px 12px; margin-bottom: 8px; break-inside: avoid-page; }
+.rd-debt__head { display: flex; justify-content: space-between; }
+.rd-debt ul { list-style: none; margin: 4px 0 0; padding: 0; columns: 2; column-gap: 24px; font-size: 9pt; }
+.rd-debt li { display: flex; justify-content: space-between; gap: 8px; break-inside: avoid; }
+
+.rd-legend { display: flex; gap: 16px; font-size: 8.5pt; margin: 4px 0; }
+.rd-key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-inline-end: 5px; }
+.rd-swatch { display: inline-block; width: 14px; height: 12px; line-height: 12px; font-size: 7pt; text-align: center; border-radius: 2px; margin-inline-end: 5px; }
+.rd-key--in { background: #1e5b9c; }
+.rd-key--out { background: #c77d1e; }
+.rd-chart { display: flex; gap: 8px; height: 170px; margin: 14px 0; break-inside: avoid; }
+.rd-chart__axis { position: relative; width: 58px; margin-bottom: 18px; font-size: 8pt; color: #5b6677; }
+.rd-chart__axis span { position: absolute; inset-inline-end: 0; transform: translateY(50%); font-variant-numeric: tabular-nums; }
+.rd-chart__plot { position: relative; flex: 1; display: flex; margin-bottom: 18px; }
+.rd-chart__line { position: absolute; inset-inline: 0; border-top: 1px solid #e4e8ee; }
+.rd-chart__month { position: relative; flex: 1; }
+.rd-chart__month > span { position: absolute; top: 100%; inset-inline: 0; text-align: center; font-size: 8pt; color: #5b6677; }
+.rd-chart__bars { display: flex; gap: 2px; align-items: flex-end; justify-content: center; height: 100%; }
+.rd-chart__bars i { width: 34%; max-width: 20px; border-radius: 4px 4px 0 0; }
+
+.rd-cats { font-size: 9.5pt; break-inside: avoid; }
+.rd-cat { display: grid; grid-template-columns: 34% 1fr 80px 48px; gap: 10px; align-items: center; padding: 2px 0; break-inside: avoid; }
+.rd-cat__track i { display: block; height: 10px; background: #1e5b9c; border-start-end-radius: 4px; border-end-end-radius: 4px; }
+
+.rd-foot { margin-top: 20px; padding-top: 8px; border-top: 1px solid #d9dfe8; font-size: 8.5pt; color: #5b6677; }
+
+@page { @bottom-center { content: counter(page) " / " counter(pages); font: 8pt sans-serif; color: #5b6677; } }

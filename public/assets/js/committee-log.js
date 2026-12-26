@@ -231,6 +231,13 @@ export function draftFromExpense(expense, today) {
   };
 }
 
+// The completion date for an entry marked as done: the linked expense's own
+// date when it has one that already passed, otherwise today. The entry records
+// when the work happened, not when somebody ticked the button.
+export function doneDateFor(expense, today) {
+  return (expense && draftFromExpense(expense, today).doneOn) || today;
+}
+
 // Resolve an entry's expense link against the current caches. Returns null
 // when the entry carries no link at all. `status`:
 //   'linked'  — the expense exists; paidOn comes from its nearest payment

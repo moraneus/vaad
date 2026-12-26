@@ -10,7 +10,7 @@ import {
   getExpenses, getExpensePayments, getDocuments, getContacts, isCommitteeExpenseLinkAvailable,
 } from '../store.js';
 import { availableYears } from '../calc.js';
-import { plannedForYear, doneInPeriod, resolveExpenseLink, draftFromExpense } from '../committee-log.js';
+import { plannedForYear, doneInPeriod, resolveExpenseLink, draftFromExpense, doneDateFor } from '../committee-log.js';
 import { distinctValues } from '../other-income.js';
 import { filterExpenses, pickerYears, expenseStart, expenseEnd } from '../expense-picker.js';
 import { esc, fmtDate, fmtCurrency, todayISO } from '../utils.js';
@@ -206,10 +206,10 @@ export function renderCommittee() {
     if (!requireAdmin()) return;
     const it = find(b.dataset.id);
     if (!it) return;
-    // Today may fall outside the selected year; follow the item so it doesn't vanish.
-    const today = todayISO();
-    filterYear = Number(today.slice(0, 4));
-    save({ ...it, status: 'done', doneOn: today });
+    const doneOn = doneDateFor(getExpenses().find(e => e.id === it.expenseId), todayISO());
+    // That date may fall outside the selected year; follow the item so it doesn't vanish.
+    filterYear = Number(doneOn.slice(0, 4));
+    save({ ...it, status: 'done', doneOn });
   }));
   document.querySelectorAll('[data-act="cl-undone"]').forEach(b => b.addEventListener('click', () => {
     if (!requireAdmin()) return;
@@ -415,7 +415,13 @@ export function openItemDialog(item = null, { draft = null } = {}) {
   // Picking an expense fills the entry from it. Only fields that are empty, or
   // still hold what was filled in automatically, are touched: text the admin
   // typed is never overwritten, and switching expenses replaces the old values.
-  const auto = { doneOn: isEdit ? '' : todayISO(), ...(draft || {}) };
+  // The saved date of an existing entry counts as automatic: picking an expense
+  // for it means the date should be the expense's.
+  const auto = {
+    doneOn: item?.doneOn || todayISO(),
+    targetDate: status === 'done' ? '' : (item?.targetDate || ''),
+    ...(draft || {}),
+  };
   const fill = (name, val) => {
     const el = m.bodyEl.querySelector(`#cl-form [name="${name}"]`);
     if (!el || (el.value && el.value !== auto[name])) return;

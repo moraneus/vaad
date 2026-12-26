@@ -18,7 +18,7 @@ import {
   publishedOnly,
   entryDate,
   nearestPayment,
-  resolveExpenseLink, draftFromExpense,
+  resolveExpenseLink, draftFromExpense, doneDateFor,
 } from '../public/assets/js/committee-log.js';
 import * as api from '../functions/api/committee-log.js';
 import { signToken } from '../functions/lib/crypto.js';
@@ -687,6 +687,13 @@ test('a draft from a new expense is linked, unpublished, and dated by the expens
   const future = draft({ oneOffDate: '2027-02-01' });
   assert.deepEqual([future.status, future.doneOn, future.targetDate], ['todo', null, '2027-02-01']);
   assert.equal(draft({ name: 'x'.repeat(300) }).title.length, 200, 'fits the title limit');
+});
+
+test('marking an entry done uses the date of its expense, not the day of the click', () => {
+  const at = (e) => doneDateFor(e, '2026-12-26');
+  assert.equal(at({ type: 'oneoff', oneOffDate: '2026-05-19' }), '2026-05-19');
+  assert.equal(at({ type: 'oneoff', oneOffDate: '2027-01-10' }), '2026-12-26', 'not a date in the future');
+  assert.equal(at(undefined), '2026-12-26', 'no expense');
 });
 
 test('the entry inherits the contact of the linked expense', () => {

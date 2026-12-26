@@ -1,10 +1,16 @@
 // Reports — monthly / yearly / custom range · cash flow vs accounting · CSV / PDF print
 
-import { getApartments, getPayments, getExpenses, getSettings, getCommitteeLog } from '../store.js';
+import {
+  getApartments, getPayments, getSettings, getCommitteeLog, getAdjustments, getAdjustmentPayments,
+  getInfrastructureExpenses, getInfrastructureDemands, getInfrastructurePayments, getOtherIncome,
+} from '../store.js';
 import { reportItems, publishedOnly } from '../committee-log.js';
 import { fmtCurrency, esc, fmtDate, fmtMonth, downloadBlob, todayISO } from '../utils.js';
 import { t, monthName } from '../i18n.js';
-import { monthSummary, yearSummary, rangeSummary, aggregateByCategory, cumulativeBalance, knownYears } from '../calc.js';
+import { monthSummary, yearSummary, rangeSummary, aggregateByCategory, cumulativeBalance, knownYears, apartmentMonthStatus, apartmentOutstanding } from '../calc.js';
+import { apartmentReport } from '../apartment-report.js';
+import { otherIncomeRowsForMonth } from '../other-income.js';
+import { reportDocument, apartmentLabel, balanceText, itemLabel } from './report-document.js';
 import { setHTML, renderPageHeader, Icon } from '../ui.js';
 
 let scope = 'monthly';
@@ -76,7 +82,7 @@ export function renderReports() {
   document.getElementById('month').addEventListener('change', (e) => { curMonth = Number(e.target.value); renderReports(); });
   document.getElementById('r-from')?.addEventListener('change', (e) => { rangeFrom = e.target.value || null; renderReports(); });
   document.getElementById('r-to')?.addEventListener('change', (e) => { rangeTo = e.target.value || null; renderReports(); });
-  document.getElementById('print-pdf').addEventListener('click', () => window.print());
+  document.getElementById('print-pdf').addEventListener('click', printReport);
   document.getElementById('export-csv').addEventListener('click', exportCSV);
 
   if (scope === 'monthly') renderMonthlyReport();
@@ -112,10 +118,136 @@ function renderCommitteeBlock(reportScope) {
     </div>`;
 }
 
+// Per-apartment charges, payments and open debt for a run of months.
+function apartmentsFor(months) {
+  return apartmentReport({
+    apartments: getApartments(), months, today: todayISO(),
+    openingDate: getSettings().openingBalanceDate,
+    payments: getPayments(),
+    adjustments: getAdjustments(), adjustmentPayments: getAdjustmentPayments(),
+    infraExpenses: getInfrastructureExpenses(), infraDemands: getInfrastructureDemands(), infraPayments: getInfrastructurePayments(),
+    statusOf: apartmentMonthStatus, outstandingOf: apartmentOutstanding,
+  });
+}
+
+function renderApartmentsCard({ rows, totals }) {
+  if (!rows.length) return '';
+  return `
+    <div class="card card--padless" style="margin-bottom:18px">
+      <div class="card__header"><h3 class="card__title">${esc(t('reports.apt.heading'))}</h3></div>
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>${esc(t('apt.col.number'))}</th>
+              <th class="num">${esc(t('reports.apt.feesDue'))}</th>
+              <th class="num">${esc(t('reports.apt.feesPaid'))}</th>
+              <th class="num">${esc(t('reports.apt.extrasDue'))}</th>
+              <th class="num">${esc(t('reports.apt.extrasPaid'))}</th>
+              <th class="num">${esc(t('reports.apt.paidTotal'))}</th>
+              <th>${esc(t('reports.apt.balance'))}</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map(r => `
+              <tr>
+                <td>${apartmentLabel(r.apartment)}</td>
+                <td class="num muted">${fmtCurrency(r.feesDue)}</td>
+                <td class="num">${fmtCurrency(r.feesPaid)}</td>
+                <td class="num muted">${r.extrasDue ? fmtCurrency(r.extrasDue) : '—'}</td>
+                <td class="num">${r.extrasPaid ? fmtCurrency(r.extrasPaid) : '—'}</td>
+                <td class="num"><strong>${fmtCurrency(r.paid)}</strong></td>
+                <td>
+                  <span class="badge ${r.outstanding > 0 ? 'badge--danger' : 'badge--success'}">${esc(balanceText(r.outstanding))}</span>
+                  ${r.debt ? `<div class="muted" style="font-size:12px; margin-top:4px">${r.debt.items.map(i => `${esc(itemLabel(i))}: ${fmtCurrency(i.amount)}`).join('<br>')}</div>` : ''}
+                </td>
+              </tr>`).join('')}
+          </tbody>
+          <tfoot>
+            <tr>
+              <td>${esc(t('reports.totalLabel'))}</td>
+              <td class="num">${fmtCurrency(totals.feesDue)}</td>
+              <td class="num">${fmtCurrency(totals.feesPaid)}</td>
+              <td class="num">${fmtCurrency(totals.extrasDue)}</td>
+              <td class="num">${fmtCurrency(totals.extrasPaid)}</td>
+              <td class="num">${fmtCurrency(totals.paid)}</td>
+              <td>${esc(t('reports.apt.totalDebt', { amount: fmtCurrency(totals.debt) }))}</td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+    </div>`;
+}
+
+// Title and period of the report on screen, for the document and the file name.
+function reportHeading() {
+  if (scope === 'monthly') return { title: t('reports.monthly'), period: fmtMonth(curYear, curMonth) };
+  if (scope === 'yearly') return { title: t('reports.yearly'), period: String(curYear) };
+  return { title: t('reports.doc.range'), period: `${fmtDate(rangeFrom)} – ${fmtDate(rangeTo)}` };
+}
+
+function buildDocument(summary, committeeScope, apartments) {
+  const settings = getSettings();
+  const today = todayISO();
+  const isPast = (m) => `${m.year}-${String(m.month).padStart(2, '0')}` <= today.slice(0, 7);
+  const reached = summary.months.filter(isPast);
+  const end = reached[reached.length - 1] || summary.months[summary.months.length - 1];
+
+  // Bills entered one by one under the same name (bank fees, electricity) read
+  // as one line.
+  const lineOf = (e) => `${e.name}\n${e.category || ''}`;
+  const spent = new Map();
+  for (const it of summary.months.flatMap(m => m.actualExpenseList)) {
+    const row = spent.get(lineOf(it.expense)) || { name: it.expense.name, category: it.expense.category, amount: 0, count: 0, paidOn: null };
+    row.amount += it.amount;
+    row.count += 1;
+    row.paidOn = it.payment?.paidOn || null;
+    spent.set(lineOf(it.expense), row);
+  }
+  // Due and not yet paid in full. Only in cash mode: the accounting view spreads
+  // annual bills over the year, which is not something that waits for payment.
+  const open = new Map();
+  for (const m of mode === 'cash' ? reached : []) {
+    for (const it of m.expectedExpenseList) {
+      const paid = m.actualExpenseList.filter(p => p.expense.id === it.expense.id).reduce((s, p) => s + p.amount, 0);
+      if (it.amount - paid < 0.01) continue;
+      const row = open.get(lineOf(it.expense)) || { name: it.expense.name, category: it.expense.category, amount: 0 };
+      row.amount += it.amount - paid;
+      open.set(lineOf(it.expense), row);
+    }
+  }
+  const byAmount = (map) => [...map.values()].sort((a, b) => b.amount - a.amount);
+
+  return reportDocument({
+    ...reportHeading(),
+    periodEnd: fmtMonth(end.year, end.month),
+    modeLabel: mode === 'cash' ? t('reports.cash') : t('reports.accounting'),
+    building: settings.buildingName || t('building.default'),
+    address: settings.buildingAddress || '',
+    summary, apartments,
+    cumulative: cumulativeBalance(end.year, end.month),
+    months: summary.months.map(m => ({ ...m, cumulative: cumulativeBalance(m.year, m.month) })),
+    expenses: byAmount(spent),
+    openExpenses: byAmount(open),
+    categories: aggregateByCategory(summary.months.flatMap(m => m.actualExpenseList)),
+    otherIncome: summary.months.flatMap(m => otherIncomeRowsForMonth(getOtherIncome(), m.year, m.month)),
+    committee: reportItems(publishedOnly(getCommitteeLog()), committeeScope),
+  });
+}
+
+// The browser offers the page title as the PDF's file name.
+function printReport() {
+  const before = document.title;
+  const { title, period } = reportHeading();
+  document.title = `${title} ${period} - ${getSettings().buildingName || t('building.default')}`;
+  window.addEventListener('afterprint', () => { document.title = before; }, { once: true });
+  window.print();
+}
+
 function renderMonthlyReport() {
   const body = document.getElementById('report-body');
   const ms = monthSummary(curYear, curMonth, mode);
-  const settings = getSettings();
+  const apartments = apartmentsFor([ms]);
   const cum = cumulativeBalance(curYear, curMonth);
   // Build a per-expense map of expected & actual amounts for this month
   const perExpense = new Map();
@@ -141,17 +273,12 @@ function renderMonthlyReport() {
   const totalScope = expenseRows.reduce((s, it) => s + Math.max(it.actual, it.expected), 0);
   const incomeCollectionPct = ms.incomeExpected > 0 ? Math.round((ms.incomeActual / ms.incomeExpected) * 100) : 0;
   const expenseExecPct = totalScope > 0 ? Math.round((totalActual / totalScope) * 100) : (totalActual > 0 ? 100 : 0);
-  const modeLabelStr = mode === 'cash' ? t('reports.cash') : t('reports.accounting');
 
   // Category aggregation — actual only (since that's the real spend)
   const cats = aggregateByCategory(ms.actualExpenseList);
 
   setHTML(body, `
-    <div class="print-header" style="display:none">
-      <h1>${esc(t('reports.print.monthly', { month: fmtMonth(curYear, curMonth) }))}</h1>
-      <div class="meta">${esc(t('reports.print.generated', { building: settings.buildingName || t('building.default'), mode: modeLabelStr, date: fmtDate(new Date().toISOString()) }))}</div>
-    </div>
-
+    <div class="screen-only">
     <div class="callout">${esc(t('reports.note.future'))}</div>
 
     <div class="stats-grid">
@@ -182,6 +309,8 @@ function renderMonthlyReport() {
         <div class="stat__hint muted">${esc(t('reports.endOf', { month: fmtMonth(curYear, curMonth) }))}</div>
       </div>
     </div>
+
+    ${renderApartmentsCard(apartments)}
 
     <div class="card card--padless" style="margin-bottom:18px">
       <div class="card__header"><h3 class="card__title">${esc(t('reports.byExpense'))}</h3></div>
@@ -249,13 +378,15 @@ function renderMonthlyReport() {
     ` : ''}
 
     ${renderCommitteeBlock({ kind: 'month', year: curYear, month: curMonth })}
+    </div>
+    ${buildDocument({ ...ms, months: [ms] }, { kind: 'month', year: curYear, month: curMonth }, apartments)}
   `);
 }
 
 function renderYearlyReport() {
   const body = document.getElementById('report-body');
   const ys = yearSummary(curYear, mode);
-  const settings = getSettings();
+  const apartments = apartmentsFor(ys.months);
   // Categories: actual spend only
   const allCats = new Map();
   for (const ms of ys.months) {
@@ -265,16 +396,11 @@ function renderYearlyReport() {
     }
   }
   const cats = [...allCats.entries()].sort((a, b) => b[1] - a[1]);
-  const modeLabelStr = mode === 'cash' ? t('reports.cash') : t('reports.accounting');
   const incomeCollectionPct = ys.incomeExpected > 0 ? Math.round((ys.incomeActual / ys.incomeExpected) * 100) : 0;
   const expenseExecPct = ys.expectedExpenses > 0 ? Math.round((ys.actualExpenses / ys.expectedExpenses) * 100) : (ys.actualExpenses > 0 ? 100 : 0);
 
   setHTML(body, `
-    <div class="print-header" style="display:none">
-      <h1>${esc(t('reports.print.yearly', { year: curYear }))}</h1>
-      <div class="meta">${esc(t('reports.print.generated', { building: settings.buildingName || t('building.default'), mode: modeLabelStr, date: fmtDate(new Date().toISOString()) }))}</div>
-    </div>
-
+    <div class="screen-only">
     <div class="callout">${esc(t('reports.note.future'))}</div>
 
     <div class="stats-grid">
@@ -304,6 +430,8 @@ function renderYearlyReport() {
         <div class="stat__hint">${esc(t('reports.endYearHint'))}</div>
       </div>
     </div>
+
+    ${renderApartmentsCard(apartments)}
 
     <div class="card card--padless" style="margin-bottom:18px">
       <div class="card__header"><h3 class="card__title">${esc(t('reports.byMonth'))}</h3></div>
@@ -376,6 +504,8 @@ function renderYearlyReport() {
     ` : ''}
 
     ${renderCommitteeBlock({ kind: 'year', year: curYear })}
+    </div>
+    ${buildDocument(ys, { kind: 'year', year: curYear }, apartments)}
   `);
 }
 
@@ -395,7 +525,7 @@ function renderRangeReport() {
     return;
   }
   const rs = rangeSummary(rangeFrom, rangeTo, mode);
-  const settings = getSettings();
+  const apartments = apartmentsFor(rs.months);
   const allCats = new Map();
   for (const ms of rs.months) {
     for (const it of (ms.actualExpenseList || [])) {
@@ -404,16 +534,11 @@ function renderRangeReport() {
     }
   }
   const cats = [...allCats.entries()].sort((a, b) => b[1] - a[1]);
-  const modeLabelStr = mode === 'cash' ? t('reports.cash') : t('reports.accounting');
   const incomeCollectionPct = rs.incomeExpected > 0 ? Math.round((rs.incomeActual / rs.incomeExpected) * 100) : 0;
   const expenseExecPct = rs.expectedExpenses > 0 ? Math.round((rs.actualExpenses / rs.expectedExpenses) * 100) : (rs.actualExpenses > 0 ? 100 : 0);
 
   setHTML(body, `
-    <div class="print-header" style="display:none">
-      <h1>${esc(t('reports.print.range', { from: fmtDate(rangeFrom), to: fmtDate(rangeTo) }))}</h1>
-      <div class="meta">${esc(t('reports.print.generated', { building: settings.buildingName || t('building.default'), mode: modeLabelStr, date: fmtDate(new Date().toISOString()) }))}</div>
-    </div>
-
+    <div class="screen-only">
     <div class="callout">${esc(t('reports.range.headline', { from: fmtDate(rangeFrom), to: fmtDate(rangeTo), n: rs.months.length }))}</div>
 
     <div class="stats-grid">
@@ -437,6 +562,8 @@ function renderRangeReport() {
         <div class="stat__hint">${esc(t('reports.expectedBalance'))}: ${fmtCurrency(rs.expectedBalance)}</div>
       </div>
     </div>
+
+    ${renderApartmentsCard(apartments)}
 
     <div class="card card--padless" style="margin-bottom:18px">
       <div class="card__header"><h3 class="card__title">${esc(t('reports.byMonth'))}</h3></div>
@@ -506,6 +633,8 @@ function renderRangeReport() {
     ` : ''}
 
     ${renderCommitteeBlock({ kind: 'range', from: rangeFrom, to: rangeTo })}
+    </div>
+    ${buildDocument(rs, { kind: 'range', from: rangeFrom, to: rangeTo }, apartments)}
   `);
 }
 
@@ -528,12 +657,12 @@ function exportCSV() {
     csv += `${t('reports.monthly')},${fmtMonth(curYear, curMonth)}\n`;
     csv += `Building,${quote(buildingName)}\n`;
     csv += `Mode,${mode === 'cash' ? t('reports.cash') : t('reports.accounting')}\n\n`;
-    csv += `${t('reports.incomeExpectedLabel')},${ms.incomeExpected}\n`;
-    csv += `${t('reports.incomeActualLabel')},${ms.incomeActual}\n`;
-    csv += `${t('reports.expectedExpenses')},${ms.expectedExpenses}\n`;
-    csv += `${t('reports.expenseActualLabel')},${ms.actualExpenses}\n`;
-    csv += `${t('reports.expectedBalance')},${ms.expectedBalance}\n`;
-    csv += `${t('reports.actualBalance')},${ms.balance}\n\n`;
+    csv += `${t('reports.incomeExpectedLabel')},${agorot(ms.incomeExpected)}\n`;
+    csv += `${t('reports.incomeActualLabel')},${agorot(ms.incomeActual)}\n`;
+    csv += `${t('reports.expectedExpenses')},${agorot(ms.expectedExpenses)}\n`;
+    csv += `${t('reports.expenseActualLabel')},${agorot(ms.actualExpenses)}\n`;
+    csv += `${t('reports.expectedBalance')},${agorot(ms.expectedBalance)}\n`;
+    csv += `${t('reports.actualBalance')},${agorot(ms.balance)}\n\n`;
     // Per-expense expected vs actual
     const perExp = new Map();
     for (const it of ms.expectedExpenseList) perExp.set(it.expense.id, { e: it.expense, expected: it.amount, actual: 0 });
@@ -557,9 +686,9 @@ function exportCSV() {
     csv += `Mode,${mode === 'cash' ? t('reports.cash') : t('reports.accounting')}\n\n`;
     csv += `${t('common.month')},${t('reports.incomeExpectedLabel')},${t('reports.incomeActualLabel')},${t('reports.expectedExpenses')},${t('reports.expenseActualLabel')},${t('reports.actualBalance')},${t('reports.col.cumulative')}\n`;
     for (const ms of rs.months) {
-      csv += `${monthName(ms.month)} ${ms.year},${ms.incomeExpected},${ms.incomeActual},${ms.expectedExpenses},${ms.actualExpenses},${ms.balance},${cumulativeBalance(ms.year, ms.month)}\n`;
+      csv += `${monthName(ms.month)} ${ms.year},${agorot(ms.incomeExpected)},${agorot(ms.incomeActual)},${agorot(ms.expectedExpenses)},${agorot(ms.actualExpenses)},${agorot(ms.balance)},${agorot(cumulativeBalance(ms.year, ms.month))}\n`;
     }
-    csv += `${t('reports.totalLabel')},${rs.incomeExpected},${rs.incomeActual},${rs.expectedExpenses},${rs.actualExpenses},${rs.balance},\n`;
+    csv += `${t('reports.totalLabel')},${agorot(rs.incomeExpected)},${agorot(rs.incomeActual)},${agorot(rs.expectedExpenses)},${agorot(rs.actualExpenses)},${agorot(rs.balance)},\n`;
   } else {
     const ys = yearSummary(curYear, mode);
     filename = t('reports.export.yearly', { year: curYear, mode });
@@ -569,12 +698,31 @@ function exportCSV() {
     csv += `${t('common.month')},${t('reports.incomeExpectedLabel')},${t('reports.incomeActualLabel')},${t('reports.expectedExpenses')},${t('reports.expenseActualLabel')},${t('reports.actualBalance')},${t('reports.col.cumulative')}\n`;
     for (let i = 0; i < 12; i++) {
       const ms = ys.months[i];
-      csv += `${monthName(i + 1)},${ms.incomeExpected},${ms.incomeActual},${ms.expectedExpenses},${ms.actualExpenses},${ms.balance},${cumulativeBalance(curYear, i + 1)}\n`;
+      csv += `${monthName(i + 1)},${agorot(ms.incomeExpected)},${agorot(ms.incomeActual)},${agorot(ms.expectedExpenses)},${agorot(ms.actualExpenses)},${agorot(ms.balance)},${agorot(cumulativeBalance(curYear, i + 1))}\n`;
     }
-    csv += `${t('reports.totalLabel')},${ys.incomeExpected},${ys.incomeActual},${ys.expectedExpenses},${ys.actualExpenses},${ys.balance},\n`;
+    csv += `${t('reports.totalLabel')},${agorot(ys.incomeExpected)},${agorot(ys.incomeActual)},${agorot(ys.expectedExpenses)},${agorot(ys.actualExpenses)},${agorot(ys.balance)},\n`;
   }
+  csv += apartmentsCSV();
   downloadBlob(new Blob([BOM + csv], { type: 'text/csv;charset=utf-8' }), filename);
 }
+
+function apartmentsCSV() {
+  const months = scope === 'monthly' ? [{ year: curYear, month: curMonth }]
+    : scope === 'yearly' ? Array.from({ length: 12 }, (_, i) => ({ year: curYear, month: i + 1 }))
+    : rangeFrom && rangeTo ? rangeSummary(rangeFrom, rangeTo, mode).months : [];
+  const { rows, totals } = apartmentsFor(months);
+  if (!rows.length) return '';
+  const line = (cells) => cells.map(quote).join(',') + '\n';
+  const amounts = (r) => [r.feesDue, r.feesPaid, r.extrasDue, r.extrasPaid, r.paid];
+  return '\n' + line([t('reports.apt.heading')])
+    + line([t('apt.col.number'), t('apt.col.owner'), t('reports.apt.feesDue'), t('reports.apt.feesPaid'), t('reports.apt.extrasDue'), t('reports.apt.extrasPaid'), t('reports.apt.paidTotal'), t('reports.apt.debt'), t('reports.apt.creditCol'), t('reports.apt.debtFor')])
+    + rows.map(r => line([r.apartment.number, r.apartment.owner || '', ...amounts(r), Math.max(0, r.outstanding), Math.max(0, -r.outstanding),
+      (r.debt?.items || []).map(i => `${itemLabel(i)}: ${i.amount}`).join(' | ')])).join('')
+    + line([t('reports.totalLabel'), '', ...amounts(totals), totals.debt, totals.credit, '']);
+}
+
+// Summed floats drift (127.93000000000029); a spreadsheet should not show it.
+const agorot = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
 function quote(s) {
   if (s == null) return '';
@@ -582,7 +730,3 @@ function quote(s) {
   if (str.includes(',') || str.includes('"') || str.includes('\n')) return `"${str.replace(/"/g, '""')}"`;
   return str;
 }
-
-const printStyle = document.createElement('style');
-printStyle.textContent = '@media print { .print-header { display:block !important; } }';
-document.head.appendChild(printStyle);
