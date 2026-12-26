@@ -6,6 +6,11 @@ import { logAudit } from '../lib/audit.js';
 
 const FIELDS = 'id, company, name, role, phone, email, notes';
 
+// What a resident gets: only what the expenses and income screens render next
+// to a linked contact. Supplier bank accounts, email and the committee's notes
+// belong to the contacts screen, which is admin-only.
+const TENANT_FIELDS = 'id, company, name, phone';
+
 // Loads multi-phone rows for one or many contacts. Returns Map<id, []> with
 // each entry an ordered array of { id, label, phone }.
 async function loadPhonesByContact(db, ids) {
@@ -86,8 +91,10 @@ async function writeBankDetails(db, contactId, b) {
 
 export const onRequestGet = async ({ request, env }) => {
   const r = await requireRead(env, request); if (r.error) return r.error;
-  const rows = await env.DB.prepare(`SELECT ${FIELDS} FROM contacts ORDER BY company COLLATE NOCASE`).all();
+  const isAdmin = r.sess.role === 'admin';
+  const rows = await env.DB.prepare(`SELECT ${isAdmin ? FIELDS : TENANT_FIELDS} FROM contacts ORDER BY company COLLATE NOCASE`).all();
   const contacts = rows.results || [];
+  if (!isAdmin) return json({ contacts });
   const ids = contacts.map(c => c.id);
   const phonesMap = await loadPhonesByContact(env.DB, ids);
   const bankMap = await loadBankByContact(env.DB, ids);

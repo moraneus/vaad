@@ -1024,6 +1024,14 @@ CREATE TABLE IF NOT EXISTS committee_log (
   target_date       TEXT,
   done_on           TEXT,
   include_in_report INTEGER NOT NULL DEFAULT 0,
+  -- Optional link to the expense this work generated. The entry inherits that
+  -- expense's payment date and documents (resolved live on every render, never
+  -- snapshotted). ON DELETE SET NULL: deleting the expense leaves the diary
+  -- entry intact with the link removed, rather than deleting a record of work.
+  -- NOTE: this column was added after the first release. schema.sql re-runs on
+  -- every deploy and carries no ALTER TABLE, so an EXISTING database needs the
+  -- one-time migration in docs/operations.md. The API tolerates its absence.
+  expense_id        TEXT REFERENCES expenses(id) ON DELETE SET NULL,
   created_at        TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
 );

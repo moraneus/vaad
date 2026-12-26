@@ -227,14 +227,37 @@ These were mine, not the user's; flagged so they can be overridden on reading:
 - Attaching photos/documents to an item. The document system already supports
   `{ type, id }` owners, so this is additive and small; left out of v1 to keep
   the first cut lean.
-- Linking an item to the expense it generated. **Requested by the user on
-  2026-12-22, with specifics:** when creating a diary entry, the admin picks an
-  expense to link, and the entry then *inherits* from it — the expense's
-  attached document(s) and its payment date — rather than the admin re-entering
-  or re-uploading them. Open questions for that piece: whether the inherited
-  values are a live reference (entry re-reads the expense) or a snapshot taken
-  at link time; which payment the date comes from when a monthly expense has
-  many; and whether an inherited document becomes resident-visible when the
-  item is published.
+- **Linking an item to the expense it generated — SPECIFIED 2026-12-23, now
+  being built.** The admin picks an expense when creating or editing an entry;
+  the entry inherits that expense's payment date and documents rather than the
+  admin re-entering or re-uploading them. The three questions left open on
+  2026-12-22 were answered by the user on 2026-12-23:
+
+  - **Live reference, not a snapshot.** The entry stores only `expense_id` and
+    re-reads the expense on every render, so a corrected amount is corrected
+    everywhere and no stale copies exist. The cost, accepted: an old diary
+    entry can change after it was written.
+  - **The payment nearest the entry's date.** An entry about March work shows
+    the March payment.
+  - **Inherited documents stay admin-only**, even when the entry is published
+    to residents. Expense paperwork carries supplier pricing and bank details;
+    publishing an entry must never publish an invoice as a side effect. An
+    admin who wants residents to see a document attaches it deliberately.
+  - **Deleted expense — my ruling, not the user's.** The entry survives and
+    shows the link as removed. A diary records what the committee did; losing
+    an entry because an expense was tidied away is worse than showing a gap.
+
+  **Where the documents come from (corrected 2026-12-26):** documents attach
+  both to an expense (`document_links`, type `expense`) and to a single payment
+  (`expense_payment_documents`). The entry shows the expense's own documents
+  plus those of the payment nearest the entry's date; that payment also
+  supplies the date. The first build read only the payment table and would have
+  hidden every document attached to the expense itself.
+
+  **Migration:** this adds `expense_id` to `committee_log`. `schema.sql` is
+  re-run on every deploy and contains no `ALTER TABLE`, by design, so the
+  column must be added to the `CREATE TABLE` for fresh installs *and* applied
+  by hand once to existing databases. Same trap as the owners backfill.
+
 - Year tabs (B3) land as a separate piece of work and will replace this
   view's year filter with the shared control.

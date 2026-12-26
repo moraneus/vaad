@@ -49,7 +49,14 @@ async function loadSettings(db) {
 
 export const onRequestGet = async ({ request, env }) => {
   const r = await requireRead(env, request); if (r.error) return r.error;
-  return json(await loadSettings(env.DB));
+  const settings = await loadSettings(env.DB);
+  if (r.sess.role !== 'admin') {
+    // Email-channel configuration is for the admin settings screen only.
+    delete settings.hasResendKey;
+    delete settings.ticketsAdminEmail;
+    delete settings.ticketsEmailStatus;
+  }
+  return json(settings);
 };
 
 export const onRequestPut = async ({ request, env }) => {

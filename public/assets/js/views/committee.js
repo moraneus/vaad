@@ -5,15 +5,36 @@
 // item regardless of publish state and it prints. Which items residents see is
 // decided per row by the publish toggle (the reports screen applies it).
 
-import { getCommitteeLog, getSettings, upsertCommitteeItem, deleteCommitteeItem } from '../store.js';
+import {
+  getCommitteeLog, getSettings, upsertCommitteeItem, deleteCommitteeItem,
+  getExpenses, getExpensePayments, getDocuments, isCommitteeExpenseLinkAvailable,
+} from '../store.js';
 import { availableYears } from '../calc.js';
-import { plannedForYear, doneInPeriod } from '../committee-log.js';
+import { plannedForYear, doneInPeriod, resolveExpenseLink } from '../committee-log.js';
 import { distinctValues } from '../other-income.js';
-import { esc, fmtDate, todayISO } from '../utils.js';
+import { esc, fmtDate, fmtCurrency, todayISO } from '../utils.js';
 import { t } from '../i18n.js';
+import { api } from '../api.js';
 import { setHTML, renderPageHeader, renderEmpty, openModal, confirmDialog, toast, requireAdmin, Icon } from '../ui.js';
 
 let filterYear = new Date().getFullYear();
+
+// The caches the expense link resolves against. Re-read on every render: the
+// link is a live reference, so a corrected amount or a renamed supplier shows
+// up here without the diary entry being touched.
+const linkSources = () => ({
+  expenses: getExpenses() || [],
+  payments: getExpensePayments() || [],
+  documents: getDocuments() || [],
+});
+
+// Several expenses share a name (the same supplier, year after year), so the
+// picker shows what tells them apart: type, period and amount.
+function expenseLabel(e) {
+  const from = e.oneOffDate || e.billDate || e.startDate;
+  const when = from ? fmtDate(from) + (!e.oneOffDate && e.endDate ? `–${fmtDate(e.endDate)}` : '') : '';
+  return [e.name || e.id, t(`exp.type.${e.type}`), when, fmtCurrency(e.amount)].filter(Boolean).join(' · ');
+}
 
 // Planned: soonest target first, undated last. Done: most recent first.
 const byTarget = (a, b) => {
@@ -77,6 +98,11 @@ export function renderCommittee() {
   // The PUT endpoint takes the FULL item (400 without a title), so every
   // per-row action spreads the whole object rather than sending a patch.
   const save = async (item, msgKey) => {
+    // The server validates expenseId, so a row action must not re-send a link
+    // to an expense that is no longer there (a cache that went stale when the
+    // expense was deleted) — that would turn "mark as done" into a 400.
+    const known = getExpenses() || [];
+    if (item.expenseId && !known.some(e => e.id === item.expenseId)) item = { ...item, expenseId: null };
     try { await upsertCommitteeItem(item); if (msgKey) toast(t(msgKey), 'success'); renderCommittee(); }
     catch (err) { toast(err.message || t('common.error'), 'danger'); renderCommittee(); }
   };
@@ -117,6 +143,50 @@ export function renderCommittee() {
   }));
 }
 
+// The inherited expense block: the linked expense's name, the payment date it
+// supplies, and the documents of the expense and of that payment.
+//
+// *** The documents here are ADMIN-ONLY, always — including for an entry
+// published to residents. Expense paperwork carries supplier pricing and bank
+// details, and publishing a diary entry must never publish an invoice as a
+// side effect. This screen is admin-only (the `committee` nav entry is), and
+// the tenant API projection does not even return `expense_id`, so a resident
+// has nothing to render this from. Do not copy this block into reports.js or
+// the emailed report. ***
+function renderExpenseLink(it) {
+  const link = resolveExpenseLink(it, linkSources());
+  if (!link) return '';
+  if (link.status === 'missing') {
+    // The entry survives a deleted expense and says so, rather than vanishing
+    // or silently blanking.
+    return `
+      <div class="muted" style="font-size:12px; margin-top:6px">
+        ${Icon.document} <span>${esc(t('committee.expense.missing'))}</span>
+      </div>`;
+  }
+  const docs = link.documents;
+  return `
+    <div style="font-size:12px; margin-top:6px; padding-inline-start:8px; border-inline-start:2px solid var(--border, #e5e7eb)">
+      <div class="hstack" style="gap:6px; flex-wrap:wrap; align-items:center">
+        <span class="muted">${esc(t('committee.expense.linked'))}:</span>
+        <strong>${esc(link.expenseName || '')}</strong>
+        ${link.paidOn
+          ? `<span class="muted">· ${esc(t('committee.expense.paidOn'))}: ${esc(fmtDate(link.paidOn))}</span>`
+          : `<span class="muted">· ${esc(t('committee.expense.noPayment'))}</span>`}
+      </div>
+      ${docs.length ? `
+        <div class="muted" style="margin-top:4px">${esc(t('committee.expense.docs'))}</div>
+        <div class="vstack" style="gap:2px; margin-top:2px">
+          ${docs.map(d => `
+            <span class="hstack" style="gap:4px">
+              <a href="${api.documentURL(d.id)}" target="_blank" rel="noopener" title="${esc(d.displayName || d.name)}" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:220px">${Icon.document} ${esc(d.displayName || d.name)}</a>
+              <a href="${api.documentURL(d.id)}" download="${esc(d.displayName || d.name)}" title="${esc(t('common.download'))}" style="display:inline-flex">${Icon.download}</a>
+            </span>
+          `).join('')}
+        </div>` : ''}
+    </div>`;
+}
+
 function renderRow(it) {
   const isDone = it.status === 'done';
   const date = isDone ? it.doneOn : it.targetDate;
@@ -132,6 +202,7 @@ function renderRow(it) {
             ${date ? `<span class="muted" style="font-size:12px">${esc(fmtDate(date))}</span>` : ''}
           </div>
           ${it.details ? `<div style="white-space:pre-wrap; font-size:13px; margin-top:6px">${esc(it.details)}</div>` : ''}
+          ${renderExpenseLink(it)}
           ${it.reportNote ? `<div class="muted" style="white-space:pre-wrap; font-size:12px; margin-top:4px${published ? '' : '; opacity:.6'}"><strong>${esc(t('committee.field.reportNote'))}:</strong> ${esc(it.reportNote)}</div>` : ''}
         </div>
         <div class="hstack" style="gap:8px; flex-wrap:wrap; align-items:center">
@@ -154,6 +225,17 @@ function openItemDialog(item = null) {
   const isEdit = !!item;
   const cats = distinctValues(getCommitteeLog() || [], 'category');
   const status = item?.status || 'todo';
+  // Hidden outright while the one-time migration is unapplied — the server
+  // cannot store a link yet, and a control that silently drops its value is
+  // worse than no control. A link already on the entry is still kept: the
+  // field is simply absent from the form, so the save spreads the original.
+  const canLinkExpense = isCommitteeExpenseLinkAvailable();
+  const expenses = (getExpenses() || []).slice()
+    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'he'));
+  const linkedId = item?.expenseId || '';
+  // A link whose expense was deleted: keep the row selectable as "no link" so
+  // saving the entry does not resurrect a dangling id.
+  const linkedExists = !linkedId || expenses.some(e => e.id === linkedId);
   const m = openModal({
     title: isEdit ? t('committee.edit') : t('committee.add'),
     size: 'lg',
@@ -182,6 +264,16 @@ function openItemDialog(item = null) {
           <label class="field__label">${esc(t('committee.field.targetDate'))}</label>
           <input class="input" type="date" name="targetDate" value="${esc(item?.targetDate || '')}" />
         </div>
+        ${canLinkExpense ? `
+        <div class="field" style="grid-column:1/-1">
+          <label class="field__label">${esc(t('committee.field.expense'))}</label>
+          <select class="select" name="expenseId">
+            <option value="">${esc(t('committee.field.expense.none'))}</option>
+            ${expenses.map(e => `<option value="${esc(e.id)}" ${linkedExists && e.id === linkedId ? 'selected' : ''}>${esc(expenseLabel(e))}</option>`).join('')}
+          </select>
+          <div class="field__hint">${esc(t('committee.field.expense.hint'))}</div>
+          ${linkedId && !linkedExists ? `<div class="field__hint">${esc(t('committee.expense.missing'))}</div>` : ''}
+        </div>` : ''}
         ${status === 'done' ? `
         <div class="field field--required">
           <label class="field__label">${esc(t('committee.field.doneOn'))}</label>
@@ -213,6 +305,11 @@ function openItemDialog(item = null) {
         category: data.category?.trim() || '',
         targetDate: data.targetDate || null,
         doneOn: status === 'done' ? data.doneOn : null,
+        // Only when the field was actually rendered; otherwise the spread
+        // above keeps whatever link the entry already had. A link to a
+        // deleted expense is dropped rather than re-sent (the server would
+        // reject the dangling id with a 400).
+        ...(canLinkExpense ? { expenseId: data.expenseId || null } : (linkedExists ? {} : { expenseId: null })),
       });
       toast(t('committee.saved'), 'success');
       m.close();

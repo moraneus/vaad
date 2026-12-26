@@ -66,6 +66,20 @@ SELECT a.id, 'own-' || a.id
 
 Save it to a file and run `npx wrangler d1 execute <your-d1-name> --remote --file=./owners-backfill.sql`. Do not add it back to `schema.sql`.
 
+### Upgrading from a version without `committee_log.expense_id`
+
+A committee-log entry (יומן ועד) can now be linked to the expense the work generated; the entry then shows that expense's payment date and documents instead of the admin re-entering them. The link is one new column, `committee_log.expense_id`.
+
+`schema.sql` creates `committee_log` **with** the column, so a **fresh install needs nothing** — this section is harmless to skip there. But `schema.sql` is re-applied on every deploy and deliberately contains no `ALTER TABLE` (an `ALTER` there would fail on the second deploy and break idempotency), so a database created before this change does not get the column from a redeploy. Add it **once, by hand**:
+
+```sql
+ALTER TABLE committee_log ADD COLUMN expense_id TEXT REFERENCES expenses(id) ON DELETE SET NULL;
+```
+
+Run it with `npx wrangler d1 execute <your-d1-name> --remote --command="ALTER TABLE committee_log ADD COLUMN expense_id TEXT REFERENCES expenses(id) ON DELETE SET NULL;"`. Do not add it to `schema.sql`.
+
+Running it twice is an error (`duplicate column name: expense_id`) and changes nothing — safe to shrug off. Skipping it entirely is also safe: `functions/api/committee-log.js` runs each statement optimistically with the column and retries without it, so an un-migrated database keeps serving the committee log instead of returning a 500, and the admin UI simply hides the expense picker until the column exists. Nothing is lost except the ability to link.
+
 ## Custom domain
 
 In the Cloudflare dashboard:

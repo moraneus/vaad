@@ -1,8 +1,8 @@
-// GET  /api/documents       — list metadata
+// GET  /api/documents       — admin only; list metadata
 // POST /api/documents       — upload to Google Drive
 
 import { json, error, uid } from '../../lib/util.js';
-import { requireRead, requireAdmin, requireSession } from '../../lib/guard.js';
+import { requireAdmin, requireSession } from '../../lib/guard.js';
 import { logAudit } from '../../lib/audit.js';
 import { uploadDoc, recordDocStorage, hasAnyStorage } from '../../lib/storage.js';
 
@@ -35,8 +35,15 @@ const ALLOWED_MIME = [
   'application/pdf',
 ];
 
+// Documents are ADMIN-ONLY to read. `requireRead` is only `requireSession`, so
+// until 2026-12-23 both GETs here served any logged-in resident: the list has no
+// WHERE clause and the download has no scope check, which meant every invoice,
+// quote and contract in the building — bank details included — was readable and
+// enumerable by anyone with a login. User's decision, 2026-12-23: documents
+// become admin-only and residents see nothing. test/documents-access.test.js
+// pins it; do not reach for requireRead here again.
 export const onRequestGet = async ({ request, env }) => {
-  const r = await requireRead(env, request); if (r.error) return r.error;
+  const r = await requireAdmin(env, request); if (r.error) return r.error;
   // Join document_meta to surface the admin-given display_name (falls back to
   // the original filename when no display name is set).
   const docs = await env.DB.prepare(

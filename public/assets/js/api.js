@@ -333,6 +333,13 @@ const cache = {
   tickets: [],
   otherIncome: [],
   committeeLog: [],
+  // Whether the committee log's expense_id column exists yet. The server
+  // reports it per request (see functions/api/committee-log.js); false means
+  // the one-time migration in docs/operations.md has not been applied, so the
+  // expense picker is hidden rather than silently losing its value. Tenants
+  // are never told about the link at all, so their payload omits the flag and
+  // this stays false — which is right: they must never see the picker.
+  committeeExpenseLinkAvailable: false,
 };
 
 const subscribers = new Set();
@@ -394,6 +401,7 @@ export async function refreshAll() {
   cache.tickets = tk.tickets || [];
   cache.otherIncome = oInc.otherIncome || [];
   cache.committeeLog = clog.items || [];
+  cache.committeeExpenseLinkAvailable = clog.expenseLinkAvailable === true;
   notify();
 }
 
@@ -416,5 +424,6 @@ export const getInfrastructureDemands = () => cache.infrastructureDemands;
 export const getInfrastructurePayments = () => cache.infrastructurePayments;
 export const getOtherIncome = () => cache.otherIncome;
 export const getCommitteeLog = () => cache.committeeLog;
+export const isCommitteeExpenseLinkAvailable = () => cache.committeeExpenseLinkAvailable === true;
 export const getVaadMembers = () => cache.vaadMembers;
 export const getTickets = () => cache.tickets;

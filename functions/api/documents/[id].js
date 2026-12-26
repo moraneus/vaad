@@ -1,14 +1,21 @@
-// GET    /api/documents/:id   — proxy stream from the per-row backend (R2 or Drive)
+// GET    /api/documents/:id   — admin only; proxy stream from the per-row backend (R2 or Drive)
 // PATCH  /api/documents/:id   — admin only; rename (sets display_name)
 // DELETE /api/documents/:id   — admin only; deletes from the per-row backend then DB
 
 import { json, error, readJSON } from '../../lib/util.js';
-import { requireRead, requireAdmin } from '../../lib/guard.js';
+import { requireAdmin } from '../../lib/guard.js';
 import { logAudit } from '../../lib/audit.js';
 import { downloadDoc, deleteDocBlob, resolveDocStorage } from '../../lib/storage.js';
 
+// Documents are ADMIN-ONLY to read. `requireRead` is only `requireSession`, so
+// until 2026-12-23 both GETs here served any logged-in resident: the list has no
+// WHERE clause and the download has no scope check, which meant every invoice,
+// quote and contract in the building — bank details included — was readable and
+// enumerable by anyone with a login. User's decision, 2026-12-23: documents
+// become admin-only and residents see nothing. test/documents-access.test.js
+// pins it; do not reach for requireRead here again.
 export const onRequestGet = async ({ request, env, params }) => {
-  const r = await requireRead(env, request); if (r.error) return r.error;
+  const r = await requireAdmin(env, request); if (r.error) return r.error;
   const id = params.id;
   const meta = await resolveDocStorage(env.DB, id);
   if (!meta) return error('המסמך לא נמצא', 404);

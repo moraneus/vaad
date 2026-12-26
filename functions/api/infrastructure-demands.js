@@ -8,12 +8,17 @@ import { logAudit } from '../lib/audit.js';
 const SAFE_FIELDS = `id, expense_id AS expenseId, apartment_id AS apartmentId, amount, notes,
   created_at AS createdAt, updated_at AS updatedAt`;
 
+// Residents get the same rows without the admin's private notes, which no
+// resident screen shows.
+const TENANT_FIELDS = `id, expense_id AS expenseId, apartment_id AS apartmentId, amount,
+  created_at AS createdAt, updated_at AS updatedAt`;
+
 export const onRequestGet = async ({ request, env }) => {
   const r = await requireRead(env, request); if (r.error) return r.error;
   const url = new URL(request.url);
   const expenseId = url.searchParams.get('expenseId');
   const apartmentId = url.searchParams.get('apartmentId');
-  let sql = `SELECT ${SAFE_FIELDS} FROM infrastructure_demands`;
+  let sql = `SELECT ${r.sess.role === 'admin' ? SAFE_FIELDS : TENANT_FIELDS} FROM infrastructure_demands`;
   const where = [];
   const args = [];
   if (expenseId) { where.push('expense_id = ?'); args.push(expenseId); }

@@ -13,12 +13,17 @@ import { logAudit } from '../lib/audit.js';
 
 const SAFE_FIELDS = `apartment_id AS apartmentId, year, month, amount, notes, updated_at AS updatedAt`;
 
+// Residents get the same rows without the admin's private notes, which no
+// resident screen shows.
+const TENANT_FIELDS = `apartment_id AS apartmentId, year, month, amount, updated_at AS updatedAt`;
+
 export const onRequestGet = async ({ request, env }) => {
   const r = await requireRead(env, request); if (r.error) return r.error;
   const apartmentId = new URL(request.url).searchParams.get('apartmentId');
+  const fields = r.sess.role === 'admin' ? SAFE_FIELDS : TENANT_FIELDS;
   const sql = apartmentId
-    ? `SELECT ${SAFE_FIELDS} FROM apartment_monthly_fee_overrides WHERE apartment_id = ? ORDER BY year DESC, month DESC`
-    : `SELECT ${SAFE_FIELDS} FROM apartment_monthly_fee_overrides ORDER BY apartment_id, year DESC, month DESC`;
+    ? `SELECT ${fields} FROM apartment_monthly_fee_overrides WHERE apartment_id = ? ORDER BY year DESC, month DESC`
+    : `SELECT ${fields} FROM apartment_monthly_fee_overrides ORDER BY apartment_id, year DESC, month DESC`;
   const stmt = apartmentId ? env.DB.prepare(sql).bind(apartmentId) : env.DB.prepare(sql);
   const rows = await stmt.all();
   return json({ overrides: rows.results || [] });

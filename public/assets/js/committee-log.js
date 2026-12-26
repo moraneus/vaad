@@ -120,3 +120,129 @@ export function reportItems(items, scope) {
 export function publishedOnly(items) {
   return list(items).filter(publishedOf);
 }
+
+// ---------------------------------------------------------------------------
+// Expense link ("יומן ועד" entry → הוצאה).
+//
+// An entry stores only `expense_id`. The expense, the payment and that
+// payment's documents are re-resolved on every render — a live reference, not
+// a snapshot — so a corrected amount or a renamed supplier is corrected
+// everywhere and no stale copies exist. The cost, accepted when this was
+// specified: an old diary entry can change after it was written.
+//
+// Documents attach in two places: to the expense itself (`document_links`, type
+// 'expense' — a contract, a quote) and to a single payment
+// (`expense_payment_documents` — that payment's invoice). The entry inherits
+// both: everything on the expense, plus the documents of the ONE payment
+// nearest the entry's own date, which also supplies the inherited date. Other
+// payments' documents are not shown. An expense with no payments yet is a real
+// case: no date, and only the expense's own documents.
+//
+// *** The documents returned here are ADMIN-ONLY, always — including for an
+// entry published to residents. Expense paperwork carries supplier pricing and
+// bank details, and publishing a diary entry must never publish an invoice as
+// a side effect. No caller may put resolveExpenseLink() output into a tenant
+// payload, a report or an email; the tenant projection in
+// functions/api/committee-log.js does not even return `expense_id`, and the
+// report builders deliberately never call this function. ***
+// ---------------------------------------------------------------------------
+
+const expenseIdOf = (i) => (i ? (i.expenseId || i.expense_id || null) : null);
+const createdAtOf = (i) => (i ? (i.createdAt || i.created_at || null) : null);
+const paidOnOf = (p) => (p ? (p.paidOn || p.paid_on || null) : null);
+const paymentExpenseOf = (p) => (p ? (p.expenseId || p.expense_id || null) : null);
+
+// Days since the epoch for a YYYY-MM-DD (or datetime), or null. Date.UTC over
+// already-parsed integers is timezone-independent; new Date(string) is not,
+// which is why nothing here goes through it.
+function epochDay(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(typeof iso === 'string' ? iso.trim() : '');
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return Math.round(Date.UTC(year, month - 1, day) / 86400000);
+}
+
+// Compare two tuples element by element; first difference wins.
+function cmpKey(a, b) {
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] < b[i]) return -1;
+    if (a[i] > b[i]) return 1;
+  }
+  return 0;
+}
+
+// The date an entry is "about": when the work was done, else when it was meant
+// to be done, else when the entry was written. This is what picks the payment.
+export function entryDate(item) {
+  if (!item) return null;
+  return dayOf(doneOnOf(item)) || dayOf(targetOf(item)) || dayOf(createdAtOf(item));
+}
+
+// The payment nearest the entry's date, out of the payments handed in (the
+// caller filters by expense). Ties go to the EARLIER payment, then to the
+// lower id, so the pick never depends on input order.
+//
+// A payment with no `paid_on` cannot be ranked by date, so it sorts after
+// every dated one, by id. That keeps the "expense whose payments are all
+// undated" case resolving to a payment — its documents still surface — rather
+// than silently behaving like an expense with no payments at all.
+export function nearestPayment(payments, item) {
+  const target = epochDay(entryDate(item));
+  let best = null;
+  let bestKey = null;
+  for (const p of list(payments)) {
+    if (!p) continue;
+    const day = epochDay(paidOnOf(p));
+    const id = String(p.id == null ? '' : p.id);
+    const key = (day === null || target === null)
+      ? [1, 0, 0, id]
+      : [0, Math.abs(day - target), day, id];
+    if (bestKey === null || cmpKey(key, bestKey) < 0) {
+      best = p;
+      bestKey = key;
+    }
+  }
+  return best;
+}
+
+// Resolve an entry's expense link against the current caches. Returns null
+// when the entry carries no link at all. `status`:
+//   'linked'  — the expense exists; paidOn comes from its nearest payment
+//               (null when there is none), documents from the expense itself
+//               and from that payment.
+//   'missing' — the expense is gone. The entry SURVIVES and says the link was
+//               removed; a diary records what the committee did, and losing an
+//               entry because an expense was tidied away is worse than a gap.
+//
+// `sources` is { expenses, payments, documents } in either the REST (camelCase)
+// or the raw-row (snake_case) shape. Read the admin-only warning at the top of
+// this block before using `documents`.
+export function resolveExpenseLink(item, sources) {
+  const expenseId = expenseIdOf(item);
+  if (!expenseId) return null;
+  const s = sources || {};
+  const expense = list(s.expenses).find((e) => e && e.id === expenseId) || null;
+  if (!expense) {
+    return { expenseId, status: 'missing', expenseName: null, paymentId: null, paidOn: null, documents: [] };
+  }
+  const payment = nearestPayment(
+    list(s.payments).filter((p) => p && paymentExpenseOf(p) === expenseId),
+    item,
+  );
+  const paymentId = payment ? (payment.id || null) : null;
+  const documents = list(s.documents).filter((d) => d && list(d.links).some((l) => l && (
+    (l.type === 'expense' && l.targetId === expenseId)
+    || (paymentId !== null && l.type === 'expense_payment' && l.targetId === paymentId)
+  )));
+  return {
+    expenseId,
+    status: 'linked',
+    expenseName: expense.name || null,
+    paymentId,
+    paidOn: payment ? dayOf(paidOnOf(payment)) : null,
+    documents,
+  };
+}

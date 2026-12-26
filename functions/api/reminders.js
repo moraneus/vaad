@@ -2,14 +2,16 @@
 // One reminder per expense at most (enforced by unique index in schema).
 
 import { json, error, readJSON, pickStr, pickInt, isISODate, uid } from '../lib/util.js';
-import { requireRead, requireAdmin } from '../lib/guard.js';
+import { requireAdmin } from '../lib/guard.js';
 import { logAudit } from '../lib/audit.js';
 
 const SAFE_FIELDS = `id, title, note, due_date AS dueDate, lead_days AS leadDays,
   expense_id AS expenseId, acknowledged_at AS acknowledgedAt, created_at AS createdAt`;
 
+// Admin-only: reminders carry the committee's free-text notes, and no resident
+// screen shows them. test/resident-reads.test.js pins it.
 export const onRequestGet = async ({ request, env }) => {
-  const r = await requireRead(env, request); if (r.error) return r.error;
+  const r = await requireAdmin(env, request); if (r.error) return r.error;
   const rows = await env.DB.prepare(`SELECT ${SAFE_FIELDS} FROM reminders ORDER BY due_date ASC, created_at ASC`).all();
   return json({ reminders: rows.results });
 };
