@@ -483,7 +483,7 @@ test('committee i18n keys exist in both languages and both trees', () => {
     'committee.field.expense', 'committee.field.expense.none', 'committee.field.expense.hint',
     'committee.expense.search', 'committee.expense.choose', 'committee.expense.change', 'committee.expense.clear', 'committee.expense.count', 'committee.expense.noMatch',
     'committee.expense.linked', 'committee.expense.missing', 'committee.expense.noPayment',
-    'committee.expense.paidOn', 'committee.expense.docs', 'committee.expense.unavailable',
+    'committee.expense.paidOn', 'committee.expense.contact', 'committee.expense.docs', 'committee.expense.unavailable',
     'reports.committee.heading', 'reports.committee.done', 'reports.committee.planned',
   ];
   const root = dirname(fileURLToPath(import.meta.url));
@@ -682,10 +682,20 @@ test('a draft from a new expense is linked, unpublished, and dated by the expens
     includeInReport: false, expenseId: 'exp-9',
   });
   const recurring = draft({ type: 'monthly', oneOffDate: '2027-02-01', startDate: '2026-12-01', endDate: '2027-11-30' });
-  assert.deepEqual([recurring.status, recurring.doneOn], ['done', '2026-12-26']);
+  assert.deepEqual([recurring.status, recurring.doneOn], ['done', '2026-12-01'], 'a recurring expense gives its start date');
+  assert.equal(draft({ type: 'monthly' }).doneOn, '2026-12-26', 'today when it has no date');
   const future = draft({ oneOffDate: '2027-02-01' });
   assert.deepEqual([future.status, future.doneOn, future.targetDate], ['todo', null, '2027-02-01']);
   assert.equal(draft({ name: 'x'.repeat(300) }).title.length, 200, 'fits the title limit');
+});
+
+test('the entry inherits the contact of the linked expense', () => {
+  const contacts = [{ id: 'c1', company: 'א' }, { id: 'c2', company: 'ב' }];
+  const at = (contactId) => resolveExpenseLink({ id: 'x', status: 'todo', expense_id: 'exp-1' },
+    { ...SOURCES, contacts, expenses: [{ id: 'exp-1', name: 'n', contactId }] }).contact;
+  assert.equal(at('c2').company, 'ב');
+  assert.equal(at(null), null);
+  assert.equal(at('deleted'), null);
 });
 
 test('an entry with no expense link resolves to null', () => {
@@ -706,7 +716,7 @@ test('an expense with no payments yet shows the name alone, no date, no document
 test('a deleted expense leaves the entry intact and reports the link as removed', () => {
   const r = resolveExpenseLink({ id: 'clog-1', status: 'done', done_on: '2026-03-18', expense_id: 'exp-gone' }, SOURCES);
   assert.deepEqual(r, {
-    expenseId: 'exp-gone', status: 'missing', expenseName: null,
+    expenseId: 'exp-gone', status: 'missing', expenseName: null, contact: null,
     paymentId: null, paidOn: null, documents: [],
   });
 });
@@ -716,7 +726,7 @@ test('resolveExpenseLink never reaches across expenses, and is inert on junk inp
   assert.equal(r.paymentId, 'epay-mar', 'exp-2 has a payment one day closer; it must not be chosen');
   for (const bad of [null, undefined, {}, { expenses: null, payments: null, documents: null }]) {
     const x = resolveExpenseLink({ id: 'c', status: 'todo', expense_id: 'exp-1', created_at: '2026-03-01' }, bad);
-    assert.deepEqual(x, { expenseId: 'exp-1', status: 'missing', expenseName: null, paymentId: null, paidOn: null, documents: [] });
+    assert.deepEqual(x, { expenseId: 'exp-1', status: 'missing', expenseName: null, contact: null, paymentId: null, paidOn: null, documents: [] });
   }
   const noLinks = [{ id: 'd1', name: 'x' }, { id: 'd2', name: 'y', links: null }];
   const r2 = resolveExpenseLink({ id: 'c', status: 'done', done_on: '2026-03-18', expense_id: 'exp-1' },

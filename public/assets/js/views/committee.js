@@ -10,7 +10,7 @@ import {
   getExpenses, getExpensePayments, getDocuments, getContacts, isCommitteeExpenseLinkAvailable,
 } from '../store.js';
 import { availableYears } from '../calc.js';
-import { plannedForYear, doneInPeriod, resolveExpenseLink } from '../committee-log.js';
+import { plannedForYear, doneInPeriod, resolveExpenseLink, draftFromExpense } from '../committee-log.js';
 import { distinctValues } from '../other-income.js';
 import { filterExpenses, pickerYears, expenseStart, expenseEnd } from '../expense-picker.js';
 import { esc, fmtDate, fmtCurrency, todayISO } from '../utils.js';
@@ -27,20 +27,27 @@ const linkSources = () => ({
   expenses: getExpenses() || [],
   payments: getExpensePayments() || [],
   documents: getDocuments() || [],
+  contacts: getContacts() || [],
 });
 
+const contactName = (e) => {
+  const c = e.contactId && (getContacts() || []).find(x => x.id === e.contactId);
+  return c ? (c.company || c.name || '') : '';
+};
+
 // Several expenses share a name (the same supplier, year after year), so the
-// picker shows what tells them apart: type, period and amount.
+// picker shows what tells them apart: type, period, amount and supplier.
 function expenseMeta(e) {
   const when = [expenseStart(e), expenseEnd(e)].filter(Boolean).map(fmtDate).join('–');
-  return [t(`exp.type.${e.subtype || e.type}`), when, fmtCurrency(e.amount)].filter(Boolean).join(' · ');
+  return [t(`exp.type.${e.subtype || e.type}`), when, fmtCurrency(e.amount), contactName(e)].filter(Boolean).join(' · ');
 }
 const expenseLabel = (e) => `${e.name || e.id} · ${expenseMeta(e)}`;
 
 // Fills `host` with the expense picker. The choice lives in a hidden
 // `expenseId` input, so the form reads it like any other field. The search
 // panel stays closed until asked for, to keep the form short.
-function mountExpensePicker(host, initialId) {
+// `onPick(expense)` runs when the admin chooses one, not for the initial value.
+function mountExpensePicker(host, initialId, onPick) {
   const expenses = getExpenses() || [];
   const today = todayISO();
   const option = (value, label) => `<option value="${esc(value)}">${esc(label)}</option>`;
@@ -114,6 +121,7 @@ function mountExpensePicker(host, initialId) {
     const row = ev.target.closest('[data-pick]');
     if (!row) return;
     select(row.dataset.pick);
+    onPick(expenses.find(x => x.id === row.dataset.pick));
     setOpen(false);
     $('toggle').focus();
   });
@@ -249,6 +257,9 @@ function renderExpenseLink(it) {
       </div>`;
   }
   const docs = link.documents;
+  const expense = (getExpenses() || []).find(e => e.id === link.expenseId);
+  const c = link.contact;
+  const phones = c ? (c.phones?.length ? c.phones.map(p => p.phone) : [c.phone]).filter(Boolean) : [];
   return `
     <div style="font-size:12px; margin-top:6px; padding-inline-start:8px; border-inline-start:2px solid var(--border, #e5e7eb)">
       <div class="hstack" style="gap:6px; flex-wrap:wrap; align-items:center">
@@ -257,6 +268,17 @@ function renderExpenseLink(it) {
         ${link.paidOn
           ? `<span class="muted">· ${esc(t('committee.expense.paidOn'))}: ${esc(fmtDate(link.paidOn))}</span>`
           : `<span class="muted">· ${esc(t('committee.expense.noPayment'))}</span>`}
+      </div>
+      <div class="screen-only">
+      <div class="muted" style="margin-top:2px">${esc([expense.category, expenseMeta(expense)].filter(Boolean).join(' · '))}</div>
+      ${expense.notes ? `<div class="muted" style="margin-top:2px; white-space:pre-wrap">${esc(expense.notes)}</div>` : ''}
+      ${c ? `
+        <div class="hstack" style="gap:6px; flex-wrap:wrap; margin-top:4px">
+          <span class="muted">${esc(t('committee.expense.contact'))}:</span>
+          <a href="#contacts?id=${esc(c.id)}">${esc([c.company, c.name].filter(Boolean).join(' · ') || '—')}</a>
+          ${phones.map(p => `<a href="tel:${esc(p)}" dir="ltr">${esc(p)}</a>`).join('')}
+          ${c.email ? `<a href="mailto:${esc(c.email)}">${esc(c.email)}</a>` : ''}
+        </div>` : ''}
       </div>
       ${docs.length ? `
         <div class="muted" style="margin-top:4px">${esc(t('committee.expense.docs'))}</div>
@@ -306,8 +328,9 @@ function renderRow(it) {
 }
 
 // `draft` pre-fills a NEW entry (the expense form hands one over); it carries
-// no id, so saving creates. Only a draft offers the status choice: it arrives
-// already marked done or planned, and that guess may be wrong.
+// no id, so saving creates. Only a new entry offers the status choice: an
+// expense sets it to done or planned, and that guess may be wrong. An existing
+// entry changes status from its row.
 export function openItemDialog(item = null, { draft = null } = {}) {
   if (!requireAdmin()) return;
   const isEdit = !!item;
@@ -334,6 +357,13 @@ export function openItemDialog(item = null, { draft = null } = {}) {
           <input class="input" name="title" required maxlength="200" value="${esc(item?.title || '')}" />
           <div class="field__hint">${esc(t('committee.field.title.hint'))}</div>
         </div>
+        ${canLinkExpense ? `
+        <div class="field" style="grid-column:1/-1">
+          <label class="field__label">${esc(t('committee.field.expense'))}</label>
+          <div id="cl-expense"></div>
+          <div class="field__hint">${esc(t('committee.field.expense.hint'))}</div>
+          ${linkedId && !linkedExists ? `<div class="field__hint">${esc(t('committee.expense.missing'))}</div>` : ''}
+        </div>` : ''}
         <div class="field" style="grid-column:1/-1">
           <label class="field__label">${esc(t('committee.field.details'))}</label>
           <textarea class="input" name="details" rows="3" maxlength="4000">${esc(item?.details || '')}</textarea>
@@ -352,24 +382,17 @@ export function openItemDialog(item = null, { draft = null } = {}) {
           <label class="field__label">${esc(t('committee.field.targetDate'))}</label>
           <input class="input" type="date" name="targetDate" value="${esc(item?.targetDate || '')}" />
         </div>
-        ${canLinkExpense ? `
-        <div class="field" style="grid-column:1/-1">
-          <label class="field__label">${esc(t('committee.field.expense'))}</label>
-          <div id="cl-expense"></div>
-          <div class="field__hint">${esc(t('committee.field.expense.hint'))}</div>
-          ${linkedId && !linkedExists ? `<div class="field__hint">${esc(t('committee.expense.missing'))}</div>` : ''}
-        </div>` : ''}
-        ${draft ? `
+        ${!isEdit ? `
         <div class="field">
           <label class="field__label">${esc(t('committee.field.status'))}</label>
           <select class="select" id="cl-status">
             ${['done', 'todo'].map(s => `<option value="${s}" ${s === status ? 'selected' : ''}>${esc(t(`committee.status.${s}`))}</option>`).join('')}
           </select>
         </div>` : ''}
-        ${status === 'done' || draft ? `
+        ${status === 'done' || !isEdit ? `
         <div class="field field--required" id="cl-done-field" style="${status === 'done' ? '' : 'display:none'}">
           <label class="field__label">${esc(t('committee.field.doneOn'))}</label>
-          <input class="input" type="date" name="doneOn" required value="${esc(item?.doneOn || (draft ? todayISO() : ''))}" />
+          <input class="input" type="date" name="doneOn" required value="${esc(item?.doneOn || (isEdit ? '' : todayISO()))}" />
         </div>` : ''}
       </form>
     `,
@@ -380,11 +403,35 @@ export function openItemDialog(item = null, { draft = null } = {}) {
   });
   if (!m) return;
   const pickerHost = m.bodyEl.querySelector('#cl-expense');
-  if (pickerHost) mountExpensePicker(pickerHost, linkedId);
-  m.bodyEl.querySelector('#cl-status')?.addEventListener('change', (e) => {
-    status = e.target.value;
-    m.bodyEl.querySelector('#cl-done-field').style.display = status === 'done' ? '' : 'none';
-  });
+  const statusSel = m.bodyEl.querySelector('#cl-status');
+  let statusChosen = false;
+  const setStatus = (s) => {
+    status = s;
+    statusSel.value = s;
+    m.bodyEl.querySelector('#cl-done-field').style.display = s === 'done' ? '' : 'none';
+  };
+  statusSel?.addEventListener('change', () => { statusChosen = true; setStatus(statusSel.value); });
+
+  // Picking an expense fills the entry from it. Only fields that are empty, or
+  // still hold what was filled in automatically, are touched: text the admin
+  // typed is never overwritten, and switching expenses replaces the old values.
+  const auto = { doneOn: isEdit ? '' : todayISO(), ...(draft || {}) };
+  const fill = (name, val) => {
+    const el = m.bodyEl.querySelector(`#cl-form [name="${name}"]`);
+    if (!el || (el.value && el.value !== auto[name])) return;
+    el.value = val;
+    auto[name] = val;
+  };
+  const inherit = (expense) => {
+    const from = draftFromExpense(expense, todayISO());
+    if (statusSel && !statusChosen) setStatus(from.status);
+    const day = from.doneOn || from.targetDate;
+    fill('title', from.title);
+    fill('category', from.category);
+    fill('targetDate', status === 'done' ? '' : day);
+    if (status === 'done') fill('doneOn', day);
+  };
+  if (pickerHost) mountExpensePicker(pickerHost, linkedId, inherit);
   m.footerEl.querySelector('[data-act="cancel"]').addEventListener('click', () => m.close());
   m.footerEl.querySelector('[data-act="save"]').addEventListener('click', async () => {
     if (!requireAdmin()) return;

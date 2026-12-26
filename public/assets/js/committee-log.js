@@ -208,16 +208,17 @@ export function nearestPayment(payments, item) {
   return best;
 }
 
-// A new, unsaved diary entry pre-filled from an expense that was just created.
-// The work is assumed done on the expense's own date (one-off types) or today;
-// a future date makes it planned work instead. Never published by default: the
+// The diary fields an expense supplies: used for the entry opened from a new
+// expense, and to fill the form when an expense is picked in it. The date is
+// the expense's own (a recurring one's start), today if it has none; a future
+// date makes it planned work instead of done. Never published by default: the
 // expense name may be a supplier the committee does not want to announce. The
 // expense's notes are not copied for the same reason.
 export function draftFromExpense(expense, today) {
   const e = expense || {};
   // By type: the form submits a leftover oneOffDate for recurring expenses too.
   const oneOff = e.type === 'oneoff' || e.type === 'variable_monthly';
-  const day = (oneOff && dayOf(e.oneOffDate)) || today;
+  const day = dayOf(oneOff ? e.oneOffDate : (e.startDate || e.billDate)) || today;
   const planned = day > today;
   return {
     title: String(e.name || '').trim().slice(0, 200),
@@ -239,7 +240,7 @@ export function draftFromExpense(expense, today) {
 //               removed; a diary records what the committee did, and losing an
 //               entry because an expense was tidied away is worse than a gap.
 //
-// `sources` is { expenses, payments, documents } in either the REST (camelCase)
+// `sources` is { expenses, payments, documents, contacts } in either the REST (camelCase)
 // or the raw-row (snake_case) shape. Read the admin-only warning at the top of
 // this block before using `documents`.
 export function resolveExpenseLink(item, sources) {
@@ -248,7 +249,7 @@ export function resolveExpenseLink(item, sources) {
   const s = sources || {};
   const expense = list(s.expenses).find((e) => e && e.id === expenseId) || null;
   if (!expense) {
-    return { expenseId, status: 'missing', expenseName: null, paymentId: null, paidOn: null, documents: [] };
+    return { expenseId, status: 'missing', expenseName: null, contact: null, paymentId: null, paidOn: null, documents: [] };
   }
   const payment = nearestPayment(
     list(s.payments).filter((p) => p && paymentExpenseOf(p) === expenseId),
@@ -263,6 +264,7 @@ export function resolveExpenseLink(item, sources) {
     expenseId,
     status: 'linked',
     expenseName: expense.name || null,
+    contact: (expense.contactId && list(s.contacts).find((c) => c && c.id === expense.contactId)) || null,
     paymentId,
     paidOn: payment ? dayOf(paidOnOf(payment)) : null,
     documents,
