@@ -7,13 +7,14 @@
 
 import {
   getCommitteeLog, getSettings, upsertCommitteeItem, deleteCommitteeItem,
-  getExpenses, getExpensePayments, getDocuments, isCommitteeExpenseLinkAvailable,
+  getExpenses, getExpensePayments, getDocuments, getContacts, isCommitteeExpenseLinkAvailable,
 } from '../store.js';
 import { availableYears } from '../calc.js';
 import { plannedForYear, doneInPeriod, resolveExpenseLink } from '../committee-log.js';
 import { distinctValues } from '../other-income.js';
+import { filterExpenses, pickerYears, expenseStart, expenseEnd } from '../expense-picker.js';
 import { esc, fmtDate, fmtCurrency, todayISO } from '../utils.js';
-import { t } from '../i18n.js';
+import { t, monthName } from '../i18n.js';
 import { api } from '../api.js';
 import { setHTML, renderPageHeader, renderEmpty, openModal, confirmDialog, toast, requireAdmin, Icon } from '../ui.js';
 
@@ -30,10 +31,93 @@ const linkSources = () => ({
 
 // Several expenses share a name (the same supplier, year after year), so the
 // picker shows what tells them apart: type, period and amount.
-function expenseLabel(e) {
-  const from = e.oneOffDate || e.billDate || e.startDate;
-  const when = from ? fmtDate(from) + (!e.oneOffDate && e.endDate ? `–${fmtDate(e.endDate)}` : '') : '';
-  return [e.name || e.id, t(`exp.type.${e.type}`), when, fmtCurrency(e.amount)].filter(Boolean).join(' · ');
+function expenseMeta(e) {
+  const when = [expenseStart(e), expenseEnd(e)].filter(Boolean).map(fmtDate).join('–');
+  return [t(`exp.type.${e.subtype || e.type}`), when, fmtCurrency(e.amount)].filter(Boolean).join(' · ');
+}
+const expenseLabel = (e) => `${e.name || e.id} · ${expenseMeta(e)}`;
+
+// Fills `host` with the expense picker. The choice lives in a hidden
+// `expenseId` input, so the form reads it like any other field. The search
+// panel stays closed until asked for, to keep the form short.
+function mountExpensePicker(host, initialId) {
+  const expenses = getExpenses() || [];
+  const today = todayISO();
+  const option = (value, label) => `<option value="${esc(value)}">${esc(label)}</option>`;
+  setHTML(host, `
+    <input type="hidden" name="expenseId" />
+    <div class="hstack" style="gap:8px; flex-wrap:wrap; align-items:center">
+      <span id="cl-exp-current" style="flex:1; min-width:180px"></span>
+      <button type="button" class="btn btn--sm" id="cl-exp-toggle" aria-expanded="false" aria-controls="cl-exp-panel"></button>
+      <button type="button" class="btn btn--sm" id="cl-exp-clear">${esc(t('committee.expense.clear'))}</button>
+    </div>
+    <div id="cl-exp-panel" hidden style="border:1px solid var(--c-border); border-radius:8px; padding:10px; margin-top:8px">
+      <input class="input" type="search" id="cl-exp-q" autocomplete="off" placeholder="${esc(t('committee.expense.search'))}" aria-label="${esc(t('committee.expense.search'))}" />
+      <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(110px, 1fr)); gap:8px; margin-top:8px">
+        <select class="select" id="cl-exp-year" aria-label="${esc(t('common.year'))}">
+          ${option('', t('common.allYears'))}${pickerYears(expenses, today).map(y => option(y, y)).join('')}
+        </select>
+        <select class="select" id="cl-exp-month" aria-label="${esc(t('common.month'))}">
+          ${option('', t('exp.filter.allMonths'))}${Array.from({ length: 12 }, (_, i) => option(i + 1, monthName(i + 1))).join('')}
+        </select>
+        <select class="select" id="cl-exp-cat" aria-label="${esc(t('committee.field.category'))}">
+          ${option('', t('common.allCategories'))}${distinctValues(expenses, 'category').map(c => option(c, c)).join('')}
+        </select>
+      </div>
+      <div class="muted" id="cl-exp-count" aria-live="polite" style="font-size:12px; margin:8px 0 4px"></div>
+      <div class="vstack" id="cl-exp-results" style="gap:4px; max-height:240px; overflow-y:auto"></div>
+    </div>
+  `);
+  const $ = (id) => host.querySelector('#cl-exp-' + id);
+  const value = host.querySelector('[name="expenseId"]');
+
+  const setOpen = (open) => {
+    $('panel').hidden = !open;
+    $('toggle').setAttribute('aria-expanded', String(open));
+    if (open) { renderResults(); $('q').focus(); }
+  };
+  const select = (id) => {
+    const e = expenses.find(x => x.id === id);
+    value.value = e ? e.id : '';
+    $('current').textContent = e ? expenseLabel(e) : t('committee.field.expense.none');
+    $('current').className = e ? '' : 'muted';
+    $('toggle').textContent = t(e ? 'committee.expense.change' : 'committee.expense.choose');
+    $('clear').style.display = e ? '' : 'none'; // .btn sets display, which beats [hidden]
+  };
+  const renderResults = () => {
+    const found = filterExpenses(expenses, {
+      query: $('q').value, year: $('year').value, month: $('month').value, category: $('cat').value,
+    }, { contacts: getContacts() || [], today });
+    $('count').textContent = found.length
+      ? t('committee.expense.count', { n: found.length, total: expenses.length })
+      : t('committee.expense.noMatch');
+    setHTML($('results'), found.map(e => `
+      <button type="button" class="btn" data-pick="${esc(e.id)}" ${e.id === value.value ? 'aria-current="true"' : ''}
+              style="display:block; width:100%; height:auto; flex-shrink:0; text-align:start; white-space:normal; padding:8px 10px">
+        <strong>${esc(e.name || e.id)}</strong>${e.category ? ` <span class="badge">${esc(e.category)}</span>` : ''}
+        <span class="muted" style="display:block; font-size:12px; font-weight:400">${esc(expenseMeta(e))}</span>
+      </button>`).join(''));
+  };
+
+  $('toggle').addEventListener('click', () => setOpen($('panel').hidden));
+  $('clear').addEventListener('click', () => { select(''); setOpen(false); $('toggle').focus(); });
+  $('q').addEventListener('input', renderResults);
+  // Enter picks the only match; it must never submit the surrounding form.
+  $('q').addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Enter') return;
+    ev.preventDefault();
+    const rows = $('results').querySelectorAll('[data-pick]');
+    if (rows.length === 1) rows[0].click();
+  });
+  for (const id of ['year', 'month', 'cat']) $(id).addEventListener('change', renderResults);
+  $('results').addEventListener('click', (ev) => {
+    const row = ev.target.closest('[data-pick]');
+    if (!row) return;
+    select(row.dataset.pick);
+    setOpen(false);
+    $('toggle').focus();
+  });
+  select(initialId);
 }
 
 // Planned: soonest target first, undated last. Done: most recent first.
@@ -221,17 +305,21 @@ function renderRow(it) {
   `;
 }
 
-function openItemDialog(item = null) {
+// `draft` pre-fills a NEW entry (the expense form hands one over); it carries
+// no id, so saving creates. Only a draft offers the status choice: it arrives
+// already marked done or planned, and that guess may be wrong.
+export function openItemDialog(item = null, { draft = null } = {}) {
+  if (!requireAdmin()) return;
   const isEdit = !!item;
+  if (!item) item = draft;
   const cats = distinctValues(getCommitteeLog() || [], 'category');
-  const status = item?.status || 'todo';
+  let status = item?.status || 'todo';
   // Hidden outright while the one-time migration is unapplied — the server
   // cannot store a link yet, and a control that silently drops its value is
   // worse than no control. A link already on the entry is still kept: the
   // field is simply absent from the form, so the save spreads the original.
   const canLinkExpense = isCommitteeExpenseLinkAvailable();
-  const expenses = (getExpenses() || []).slice()
-    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'he'));
+  const expenses = getExpenses() || [];
   const linkedId = item?.expenseId || '';
   // A link whose expense was deleted: keep the row selectable as "no link" so
   // saving the entry does not resurrect a dangling id.
@@ -267,17 +355,21 @@ function openItemDialog(item = null) {
         ${canLinkExpense ? `
         <div class="field" style="grid-column:1/-1">
           <label class="field__label">${esc(t('committee.field.expense'))}</label>
-          <select class="select" name="expenseId">
-            <option value="">${esc(t('committee.field.expense.none'))}</option>
-            ${expenses.map(e => `<option value="${esc(e.id)}" ${linkedExists && e.id === linkedId ? 'selected' : ''}>${esc(expenseLabel(e))}</option>`).join('')}
-          </select>
+          <div id="cl-expense"></div>
           <div class="field__hint">${esc(t('committee.field.expense.hint'))}</div>
           ${linkedId && !linkedExists ? `<div class="field__hint">${esc(t('committee.expense.missing'))}</div>` : ''}
         </div>` : ''}
-        ${status === 'done' ? `
-        <div class="field field--required">
+        ${draft ? `
+        <div class="field">
+          <label class="field__label">${esc(t('committee.field.status'))}</label>
+          <select class="select" id="cl-status">
+            ${['done', 'todo'].map(s => `<option value="${s}" ${s === status ? 'selected' : ''}>${esc(t(`committee.status.${s}`))}</option>`).join('')}
+          </select>
+        </div>` : ''}
+        ${status === 'done' || draft ? `
+        <div class="field field--required" id="cl-done-field" style="${status === 'done' ? '' : 'display:none'}">
           <label class="field__label">${esc(t('committee.field.doneOn'))}</label>
-          <input class="input" type="date" name="doneOn" required value="${esc(item?.doneOn || '')}" />
+          <input class="input" type="date" name="doneOn" required value="${esc(item?.doneOn || (draft ? todayISO() : ''))}" />
         </div>` : ''}
       </form>
     `,
@@ -287,6 +379,12 @@ function openItemDialog(item = null) {
     `,
   });
   if (!m) return;
+  const pickerHost = m.bodyEl.querySelector('#cl-expense');
+  if (pickerHost) mountExpensePicker(pickerHost, linkedId);
+  m.bodyEl.querySelector('#cl-status')?.addEventListener('change', (e) => {
+    status = e.target.value;
+    m.bodyEl.querySelector('#cl-done-field').style.display = status === 'done' ? '' : 'none';
+  });
   m.footerEl.querySelector('[data-act="cancel"]').addEventListener('click', () => m.close());
   m.footerEl.querySelector('[data-act="save"]').addEventListener('click', async () => {
     if (!requireAdmin()) return;
@@ -303,6 +401,7 @@ function openItemDialog(item = null) {
         details: data.details || '',
         reportNote: data.reportNote || '',
         category: data.category?.trim() || '',
+        status,
         targetDate: data.targetDate || null,
         doneOn: status === 'done' ? data.doneOn : null,
         // Only when the field was actually rendered; otherwise the spread
@@ -313,7 +412,9 @@ function openItemDialog(item = null) {
       });
       toast(t('committee.saved'), 'success');
       m.close();
-      renderCommittee();
+      // The dialog also opens over the expenses and tickets screens; rendering
+      // the diary there would replace the page under the admin.
+      if (location.hash.startsWith('#committee')) renderCommittee();
     } catch (err) {
       toast(err.message || t('common.error'), 'danger');
       saveBtn.disabled = false;

@@ -208,6 +208,28 @@ export function nearestPayment(payments, item) {
   return best;
 }
 
+// A new, unsaved diary entry pre-filled from an expense that was just created.
+// The work is assumed done on the expense's own date (one-off types) or today;
+// a future date makes it planned work instead. Never published by default: the
+// expense name may be a supplier the committee does not want to announce. The
+// expense's notes are not copied for the same reason.
+export function draftFromExpense(expense, today) {
+  const e = expense || {};
+  // By type: the form submits a leftover oneOffDate for recurring expenses too.
+  const oneOff = e.type === 'oneoff' || e.type === 'variable_monthly';
+  const day = (oneOff && dayOf(e.oneOffDate)) || today;
+  const planned = day > today;
+  return {
+    title: String(e.name || '').trim().slice(0, 200),
+    category: e.category || '',
+    status: planned ? 'todo' : 'done',
+    targetDate: planned ? day : null,
+    doneOn: planned ? null : day,
+    includeInReport: false,
+    expenseId: e.id || null,
+  };
+}
+
 // Resolve an entry's expense link against the current caches. Returns null
 // when the entry carries no link at all. `status`:
 //   'linked'  — the expense exists; paidOn comes from its nearest payment

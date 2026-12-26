@@ -18,7 +18,7 @@ import {
   publishedOnly,
   entryDate,
   nearestPayment,
-  resolveExpenseLink,
+  resolveExpenseLink, draftFromExpense,
 } from '../public/assets/js/committee-log.js';
 import * as api from '../functions/api/committee-log.js';
 import { signToken } from '../functions/lib/crypto.js';
@@ -474,12 +474,14 @@ test('committee i18n keys exist in both languages and both trees', () => {
     'committee.add', 'committee.edit', 'committee.markDone', 'committee.unmarkDone',
     'committee.field.title', 'committee.field.details', 'committee.field.reportNote',
     'committee.field.reportNote.hint', 'committee.field.category',
-    'committee.field.targetDate', 'committee.field.doneOn',
+    'committee.field.targetDate', 'committee.field.doneOn', 'committee.field.status',
+    'exp.field.createLog', 'exp.field.createLog.hint',
     'committee.publish', 'committee.published',
     'committee.section.done', 'committee.section.planned',
     'committee.field.title.hint', 'committee.doneOnRequired',
     'committee.empty', 'committee.deleted', 'committee.saved', 'committee.print',
     'committee.field.expense', 'committee.field.expense.none', 'committee.field.expense.hint',
+    'committee.expense.search', 'committee.expense.choose', 'committee.expense.change', 'committee.expense.clear', 'committee.expense.count', 'committee.expense.noMatch',
     'committee.expense.linked', 'committee.expense.missing', 'committee.expense.noPayment',
     'committee.expense.paidOn', 'committee.expense.docs', 'committee.expense.unavailable',
     'reports.committee.heading', 'reports.committee.done', 'reports.committee.planned',
@@ -671,6 +673,19 @@ test('a write that fails for any other reason is not retried without the link', 
     }), new RegExp(message.slice(10)));
     assert.equal(db.statements.filter(x => /INSERT INTO committee_log/i.test(x.sql)).length, 1);
   }
+});
+
+test('a draft from a new expense is linked, unpublished, and dated by the expense', () => {
+  const draft = (e) => draftFromExpense({ id: 'exp-9', name: ' מעלית ', category: 'תחזוקה', notes: 'private', type: 'oneoff', ...e }, '2026-12-26');
+  assert.deepEqual(draft({ oneOffDate: '2026-12-20' }), {
+    title: 'מעלית', category: 'תחזוקה', status: 'done', targetDate: null, doneOn: '2026-12-20',
+    includeInReport: false, expenseId: 'exp-9',
+  });
+  const recurring = draft({ type: 'monthly', oneOffDate: '2027-02-01', startDate: '2026-12-01', endDate: '2027-11-30' });
+  assert.deepEqual([recurring.status, recurring.doneOn], ['done', '2026-12-26']);
+  const future = draft({ oneOffDate: '2027-02-01' });
+  assert.deepEqual([future.status, future.doneOn, future.targetDate], ['todo', null, '2027-02-01']);
+  assert.equal(draft({ name: 'x'.repeat(300) }).title.length, 200, 'fits the title limit');
 });
 
 test('an entry with no expense link resolves to null', () => {

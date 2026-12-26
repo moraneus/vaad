@@ -1,6 +1,6 @@
 // Expenses — 3 types: monthly, annual (with rate history), one-off
 
-import { getExpenses, upsertExpense, deleteExpense, addExpenseRate, removeExpenseRate, getDocuments, uploadDocument, attachDocument, detachDocument, deleteDocument, upsertExpensePayment, deleteExpensePayment, setExpensePaymentFrozen, getExpensePayments, getReminders, deleteReminder, getContacts, upsertContact } from '../store.js';
+import { getExpenses, upsertExpense, deleteExpense, addExpenseRate, removeExpenseRate, getDocuments, uploadDocument, attachDocument, detachDocument, deleteDocument, upsertExpensePayment, deleteExpensePayment, setExpensePaymentFrozen, getExpensePayments, getReminders, deleteReminder, getContacts, upsertContact, isCommitteeExpenseLinkAvailable } from '../store.js';
 import { api } from '../api.js';
 import { fmtCurrency, esc, fmtDate, formatBytes, todayISO, sortHistory, monthKey, parseMonthKey, isMonthInRange, downloadBlob } from '../utils.js';
 import { t, monthName } from '../i18n.js';
@@ -8,6 +8,8 @@ import { knownCategories, expenseStatusForMonth, expenseGroupStatusForMonth, ava
 import { setHTML, renderPageHeader, renderEmpty, openModal, confirmDialog, toast, requireAdmin, Icon, refreshBell } from '../ui.js';
 import { getSession } from '../store.js';
 import { openReminderDialog } from './reminders.js';
+import { openItemDialog as openCommitteeItemDialog } from './committee.js';
+import { draftFromExpense } from '../committee-log.js';
 
 let filterType = 'all';
 let filterStatus = 'all';
@@ -1491,6 +1493,17 @@ export function openExpenseDialog(exp = null, { onSaved } = {}) {
           <div id="reminder-area"></div>
         </div>
 
+        ${!isEdit && isCommitteeExpenseLinkAvailable() ? `
+        <div class="field" style="grid-column:1/-1">
+          <label class="hstack" style="gap:8px; cursor:pointer; align-items:flex-start">
+            <input type="checkbox" id="exp-create-log" style="margin-top:3px" />
+            <span>
+              <span style="font-weight:600">${esc(t('exp.field.createLog'))}</span>
+              <div class="field__hint" style="margin-top:2px">${esc(t('exp.field.createLog.hint'))}</div>
+            </span>
+          </label>
+        </div>` : ''}
+
         <div class="field" style="grid-column:1/-1">
           <label class="field__label">${esc(t('exp.dialog.files'))}</label>
           <div class="field__hint">${esc(t('exp.dialog.filesHint'))}</div>
@@ -1806,6 +1819,7 @@ export function openExpenseDialog(exp = null, { onSaved } = {}) {
       data.endDate = `${ey}-${em}-${ed}`;
     }
     delete data.installmentsCount; // not a server field
+    const createLog = !!m.bodyEl.querySelector('#exp-create-log')?.checked;
     const saveBtn = m.footerEl.querySelector('[data-act="save"]');
     saveBtn.disabled = true;
     try {
@@ -1829,6 +1843,11 @@ export function openExpenseDialog(exp = null, { onSaved } = {}) {
       // Re-render expenses if the user is on that view; safe to call from
       // other views too — the DOM target #app-main isn't owned by tickets.
       if (location.hash.startsWith('#expenses')) renderExpenses();
+      // Last, so it opens on top. Nothing is written until the admin saves it;
+      // cancelling leaves the expense on its own.
+      if (createLog) {
+        openCommitteeItemDialog(null, { draft: draftFromExpense({ ...data, id: expenseId }, todayISO()) });
+      }
     } catch (err) {
       toast(err.message || t('common.error'), 'danger');
       saveBtn.disabled = false;
